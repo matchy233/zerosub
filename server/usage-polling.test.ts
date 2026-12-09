@@ -215,6 +215,24 @@ describe("requests to the Claude usage endpoint in an hour", () => {
     for (const count of Object.values(perAccount(asked))) expect(count).toBeLessThanOrEqual(6);
   });
 
+  it("lets even a forced refresh wait 2 minutes after the first 429, and 4 after the second", async () => {
+    const asked = stubAnthropic(() => ({ status: 429 }));
+    const { service } = await setUp();
+    const refreshAt = async (seconds: number) => {
+      vi.setSystemTime(START + seconds * 1_000);
+      await service.refreshUsage(MAIN, true);
+    };
+    await refreshAt(0);
+    await refreshAt(100);
+    expect(asked).toHaveLength(1);
+    await refreshAt(121);
+    expect(asked).toHaveLength(2);
+    await refreshAt(121 + 200);
+    expect(asked).toHaveLength(2);
+    await refreshAt(121 + 241);
+    expect(asked).toHaveLength(3);
+  });
+
   it("goes back to the normal pace once Anthropic answers again", async () => {
     let limited = true;
     const asked = stubAnthropic(() => (limited ? { status: 429 } : { status: 200 }));
