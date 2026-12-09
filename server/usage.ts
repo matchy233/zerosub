@@ -17,6 +17,15 @@ export function retryDelayMs(retryAfter: string | null, now: number = Date.now()
 }
 
 /**
+ * How long to wait after the `strikes`-th 429 in a row: 2 minutes, doubling up to the 30 minutes
+ * `retryDelayMs` allows. A provider's own `Retry-After` can be shorter than a limit that lasts (a
+ * sliding window kept full by other readers), and asking again on schedule only keeps it full.
+ */
+export function backoffMs(strikes: number): number {
+  return Math.min(30 * 60_000, 2 * 60_000 * 2 ** Math.max(0, strikes - 1));
+}
+
+/**
  * The reading with the window a limit notice is about shown as full, since the notice is the
  * freshest word on usage there is. That window is the one resetting when the notice says it will;
  * when several do, the fullest one.
