@@ -106,7 +106,7 @@ import { chooseHomesDir, chooseImportedHome, chooseImportedPiHome, homesDirFor, 
 import { maskProxy, normalizeProxy } from "./proxy";
 import { Reopener, hostCanReload } from "./reopen";
 import { SwitchGuard } from "./switch-guard";
-import { loadReadings, mergeUsage, pastReset, saveReadings, showLimit } from "./usage";
+import { backoffMs, loadReadings, mergeUsage, pastReset, saveReadings, showLimit } from "./usage";
 import { canStandIn, chooseAccount, fiveHourWindow, headroomScore, isLastResort, isLimited, isPaidStandIn, isLimitedFor, isUsable, keepsPastLimit, mostAvailable, paceScore, paceView, PENDING_MS, quotaCeilingHit, scopeCoversModel, weeklyRoomScore, weeklyWindow, withBankedReset, type Pacing, type RouteDecision, type RouteInput } from "./routing";
 import {
   ALL_SOURCES,
@@ -682,6 +682,8 @@ export class Service {
   private readonly activeAt = new Map<string, number>();
   /** The provider asked us not to read this account's usage again before then. */
   private readonly usageRetryAt = new Map<string, number>();
+  /** How many 429s in a row each account's usage read has met; each doubles the wait (see `backoffMs`). */
+  private readonly usageStrikes = new Map<string, number>();
   /** When a usage read last asked each account's CLI to renew its sign-in. */
   private readonly renewAttemptAt = new Map<string, number>();
   /** Accounts whose last usage read was live, rather than an error or the CLI's cached copy. */
@@ -1085,6 +1087,7 @@ export class Service {
     this.setUsage(accountId, null);
     this.usageLive.delete(accountId);
     this.usageRetryAt.delete(accountId);
+    this.usageStrikes.delete(accountId);
     this.usageAttemptAt.delete(accountId);
     this.lastRedeemAt.delete(accountId);
     void this.refreshUsage(accountId, true).catch(() => undefined);
@@ -4657,8 +4660,14 @@ export class Service {
         .catch(
           (error: unknown): UsageRead => ({ fetchedAt: new Date().toISOString(), windows: [], error: describe(error), cached: false, resets: null }),
         );
-      if (retryAt) this.usageRetryAt.set(accountId, retryAt);
-      else this.usageRetryAt.delete(accountId);
+      if (retryAt) {
+        const strikes = (this.usageStrikes.get(accountId) ?? 0) + 1;
+        this.usageStrikes.set(accountId, strikes);
+        this.usageRetryAt.set(accountId, Math.max(retryAt, Date.now() + backoffMs(strikes)));
+      } else {
+        this.usageStrikes.delete(accountId);
+        this.usageRetryAt.delete(accountId);
+      }
       const usage: Usage = { ...read, credits: read.credits ?? null };
       this.setUsage(accountId, mergeUsage(this.usage.get(accountId), usage));
       if (account.codexFastUntil) this.checkCodexSpeed(true);
