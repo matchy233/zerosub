@@ -176,6 +176,13 @@ describe("requests to the Claude usage endpoint in an hour", () => {
     expect(asked.length).toBeLessThanOrEqual(11);
   });
 
+  it("an account whose agent keeps taking turns is read no more than every 5 minutes", async () => {
+    const asked = stubAnthropic(() => ({ status: 200 }));
+    await run(await setUp(), HOUR, { agentTurnEveryMs: 2 * 60_000 });
+    expect(asked.length).toBeLessThanOrEqual(13);
+    expect(asked.length).toBeGreaterThanOrEqual(10);
+  });
+
   it("accounts nobody is using are read rarely", async () => {
     const asked = stubAnthropic(() => ({ status: 200 }));
     await run(await setUp({ managed: ["b", "c"] }), HOUR, { agentTurnEveryMs: 2 * 60_000 });
