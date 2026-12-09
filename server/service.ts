@@ -4689,8 +4689,8 @@ export class Service {
       const account = findAccount(await this.store.read(), accountId);
       // An API account (an added Pi account) has no subscription windows to read.
       if (!account || account.auth === "api") return;
-      const spacing = this.adapters[account.family].usageSpacingMs;
-      if (since < (force ? spacing : Math.max(spacing, 60_000))) return;
+      const { usageSpacingMs: spacing, usageBackgroundMs: background = 60_000 } = this.adapters[account.family];
+      if (since < (force ? spacing : Math.max(spacing, background))) return;
       this.usageAttemptAt.set(accountId, Date.now());
       const renew = renewLogin || this.renewsInBackground(account, Date.now());
       if (renew) this.renewAttemptAt.set(accountId, Date.now());

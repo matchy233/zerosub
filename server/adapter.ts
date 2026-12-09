@@ -102,6 +102,8 @@ export interface FamilyAdapter {
   readonly portable: boolean;
   /** Shortest gap between usage checks for one account, even when a refresh is forced. */
   readonly usageSpacingMs: number;
+  /** Shortest gap between usage checks the upkeep and finished turns make, when it is longer than `usageSpacingMs`; a forced refresh isn't held to it. 60 s by default. */
+  readonly usageBackgroundMs?: number;
   available(): Promise<{ ok: boolean; detail: string | null }>;
   /**
    * Creates or refreshes a managed home: isolated credentials, everything else shared with main.
