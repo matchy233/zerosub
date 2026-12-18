@@ -92,6 +92,9 @@ export interface ProxyState {
  */
 export type EnvPatch = Record<string, string | null>;
 
+/** Paseo starts a wrapped session as `[...wrap, command, ...args]`; the executable is an absolute path. */
+export type LaunchWrap = readonly [executable: string, ...args: string[]];
+
 /** Everything provider-specific. The service only talks to accounts through this. */
 export interface FamilyAdapter {
   readonly family: Family;
@@ -116,6 +119,11 @@ export interface FamilyAdapter {
   env(home: string | null, session?: { cwd: string }): Promise<EnvPatch>;
   /** Account-specific model IDs, or null when the catalog could not be read. */
   models?(home: string | null): Promise<ReadonlySet<string> | null>;
+  /**
+   * The launcher a session on an added account's `home` starts behind, as Paseo's launch wrap: for a
+   * CLI that takes its folder as an argument rather than from the environment.
+   */
+  launchWrap?(home: string): Promise<LaunchWrap>;
   identity(home: string | null, options?: { livePlan?: boolean }): Promise<Identity>;
   /**
    * Usage windows and banked resets. `renewLogin` lets the adapter have the CLI refresh an expired
