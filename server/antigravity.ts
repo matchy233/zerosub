@@ -11,7 +11,7 @@ import type { ApiSummary, UsageWindow } from "../shared/model";
 import { ProgressEmitter, spawnEnv, type EnvPatch, type FamilyAdapter, type Identity, type LaunchWrap, type LoginHandle, type ProxyState, type TurnEvent, type RedeemReply, type UsageRead } from "./adapter";
 import { antigravityBinary } from "./binaries";
 import { ANTIGRAVITY_AUTH_ENV } from "./families";
-import { normalizeBaseUrl, stillWanted, withHome, type ApiConfig } from "./homes";
+import { normalizeBaseUrl, prepareAntigravityHome, stillWanted, withHome, type ApiConfig } from "./homes";
 import { detectAntigravityLimit } from "./limits";
 import { readJson, readText, writeJsonAtomic } from "./json-file";
 import { dataDir, mainAntigravityDir } from "./paths";
@@ -297,7 +297,7 @@ async function conversationInUse(path: string): Promise<boolean> {
 
 export class AntigravityAdapter implements FamilyAdapter {
   readonly family = "antigravity" as const;
-  readonly portable = false;
+  readonly portable = true;
   readonly usageSpacingMs = 5 * 60_000;
 
   async env(home: string | null): Promise<EnvPatch> {
@@ -381,9 +381,9 @@ export class AntigravityAdapter implements FamilyAdapter {
     return { ok, detail: ok ? null : "Install an agy version with ACP terminal sign-in (1.5 or later)." };
   }
 
-  async prepareHome(home: string): Promise<void> {
+  async prepareHome(home: string, wanted?: () => Promise<boolean>): Promise<void> {
     if (!isolates()) throw new Error(unsupported);
-    await mkdir(home, { recursive: true, mode: 0o700 });
+    await prepareAntigravityHome(home, await geminiDir(home), false, wanted);
   }
 
   async identity(home: string | null): Promise<Identity> {
