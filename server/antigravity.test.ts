@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { connect as tlsConnect, type TLSSocket } from "node:tls";
@@ -11,6 +11,7 @@ import { missingAdapter, type Identity } from "./adapter";
 import { AntigravityAdapter, AntigravityLogin, antigravityEmail, parseAntigravityUsage, signedInAntigravityEmail } from "./antigravity";
 import { antigravityBinary } from "./binaries";
 import { acpCommand, familiesFromConfig } from "./families";
+import { forgetSyncs } from "./homes";
 import { homesDir, shownPath } from "./paths";
 import { run } from "./process";
 import { openTunnel } from "./proxy";
@@ -394,6 +395,91 @@ describe("Antigravity accounts", () => {
       });
     } finally {
       await rm(home, { recursive: true });
+    }
+  });
+
+  it.skipIf(process.platform !== "linux" && process.platform !== "win32")("lets a conversation reopen on another account, earlier ones included", async () => {
+    const root = await mkdtemp(join(tmpdir(), "zerosub-agy-share-"));
+    vi.stubEnv("PASEO_HOME", root);
+    vi.stubEnv("HOME", root);
+    vi.stubEnv("USERPROFILE", root);
+    const adapter = new AntigravityAdapter();
+    const cli = (home: string) => join(home, ".gemini", "antigravity-cli");
+    const first = join(homesDir(), "antigravity-000000000001");
+    const second = join(homesDir(), "antigravity-000000000002");
+    const removed = join(homesDir(), "antigravity-000000000003");
+    const warn = vi.spyOn(console, "warn");
+    try {
+      await mkdir(join(cli(root), "conversations"), { recursive: true });
+      await writeFile(join(cli(root), "conversations", "cli-login.db"), "the CLI login's");
+      await writeFile(join(cli(root), "conversations", "both.db"), "the CLI login's");
+      // Added before conversations were shared: its own folder holds some already, the second's none.
+      await mkdir(join(cli(first), "conversations"), { recursive: true });
+      await writeFile(join(cli(first), "conversations", "earlier.db"), "earlier");
+      await writeFile(join(cli(first), "conversations", "both.db"), "first's");
+      const written = new Date("2026-01-02T03:04:05Z");
+      await utimes(join(cli(first), "conversations", "earlier.db"), written, written);
+      await writeFile(join(cli(first), "antigravity-oauth-token"), "first's sign-in");
+      await mkdir(join(cli(second), "conversations"), { recursive: true });
+
+      await adapter.prepareHome(first);
+      await adapter.prepareHome(second);
+      await adapter.prepareHome(removed, async () => false);
+      await writeFile(join(cli(first), "conversations", "later.db"), "later");
+      await mkdir(join(cli(first), "brain", "later"), { recursive: true });
+      await writeFile(join(cli(first), "annotations", "later.pbtxt"), "note");
+
+      expect(adapter.portable).toBe(true);
+      for (const home of [root, first, second]) {
+        expect((await readdir(join(cli(home), "conversations"))).sort()).toEqual(["both.db", "cli-login.db", "earlier.db", "later.db"]);
+        expect(await readFile(join(cli(home), "conversations", "both.db"), "utf8")).toBe("the CLI login's");
+        expect((await stat(join(cli(home), "conversations", "earlier.db"))).mtime).toEqual(written);
+        expect(await readdir(join(cli(home), "brain"))).toEqual(["later"]);
+        expect(await readFile(join(cli(home), "annotations", "later.pbtxt"), "utf8")).toBe("note");
+      }
+      expect(await readdir(cli(second))).not.toContain("antigravity-oauth-token");
+      expect(await readFile(join(cli(first), "antigravity-oauth-token"), "utf8")).toBe("first's sign-in");
+      const kept = (await readdir(cli(first))).filter((name) => name.startsWith("conversations.bak-"));
+      expect(await Promise.all(kept.map(async (name) => (await readdir(join(cli(first), name))).sort()))).toEqual([["both.db", "earlier.db"]]);
+      expect((await readdir(cli(second))).filter((name) => name.includes(".bak-"))).toEqual([]);
+      await expect(stat(removed)).rejects.toThrow();
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+      vi.unstubAllEnvs();
+      await rm(root, { recursive: true, force: true, maxRetries: 5 });
+    }
+  });
+
+  it.skipIf(process.platform !== "linux" || process.getuid?.() === 0)("shares an account's own conversations once they can be moved, never losing one meanwhile", async () => {
+    const root = await mkdtemp(join(tmpdir(), "zerosub-agy-busy-"));
+    vi.stubEnv("PASEO_HOME", root);
+    vi.stubEnv("HOME", root);
+    const adapter = new AntigravityAdapter();
+    const home = join(homesDir(), "antigravity-000000000001");
+    const cli = join(home, ".gemini", "antigravity-cli");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      await mkdir(join(cli, "conversations"), { recursive: true });
+      await writeFile(join(cli, "conversations", "earlier.db"), "earlier");
+      // Stands in for Windows refusing to move a folder agy has a file in open.
+      await chmod(cli, 0o555);
+      await adapter.prepareHome(home);
+      expect(warn).toHaveBeenCalled();
+      expect(await readdir(join(cli, "conversations"))).toEqual(["earlier.db"]);
+      expect(await readdir(join(root, ".gemini", "antigravity-cli", "conversations")).catch(() => [])).toEqual([]);
+
+      await chmod(cli, 0o755);
+      forgetSyncs();
+      await adapter.prepareHome(home);
+      expect(await readdir(join(root, ".gemini", "antigravity-cli", "conversations"))).toEqual(["earlier.db"]);
+      expect(await readdir(join(cli, "conversations"))).toEqual(["earlier.db"]);
+      expect((await readdir(cli)).filter((name) => name.startsWith("conversations.bak-"))).toHaveLength(1);
+    } finally {
+      warn.mockRestore();
+      await chmod(cli, 0o755).catch(() => undefined);
+      vi.unstubAllEnvs();
+      await rm(root, { recursive: true, force: true, maxRetries: 5 });
     }
   });
 

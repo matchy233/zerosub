@@ -7,7 +7,7 @@ import { BEDROCK_FILE, bedrockSettings, isBedrockHome, readBedrockAccount } from
 import { Mutex, readJson } from "./json-file";
 import { NO_PROXY_KEYS, PROXY_KEYS, REQUIRED_NO_PROXY, bypassesProxy, maskProxy, noProxyFromEnv, proxyFromEnv, withClaudeNoProxy, withRequiredNoProxy, withoutClaudeDomains, withoutDomains } from "./proxy";
 import { providerEnv } from "./provider-env";
-import { homesDir, isOwnHome, isOwnMainHome, mainClaudeDir, mainClaudeGlobalConfig, mainClaudeStorageDir, mainCodexHome, mainConfigHome, mainCursorConfigDir, mainGrokHome, mainPiDir, mainsDir } from "./paths";
+import { homesDir, isOwnHome, isOwnMainHome, mainAntigravityDir, mainClaudeDir, mainClaudeGlobalConfig, mainClaudeStorageDir, mainCodexHome, mainConfigHome, mainCursorConfigDir, mainGrokHome, mainPiDir, mainsDir } from "./paths";
 
 /**
  * A managed account home is a real directory holding that account's own credentials and account
@@ -1385,6 +1385,51 @@ export async function codexSqliteHome(): Promise<string | null> {
   // A `sqlite_home` in the (shared) config.toml already applies to every account.
   if (/^\s*sqlite_home\s*=/m.test(config)) return null;
   return mainCodexHome();
+}
+
+// --------------------------------------------------------------------------- Antigravity
+
+/** What agy keeps a conversation in, by its ID: shared, so an agent reopens on another account with it. */
+const ANTIGRAVITY_SHARED_DIRS = ["conversations", "brain", "annotations"];
+
+/**
+ * Brings an Antigravity folder (`dir`, the `--gemini_dir` of `home`) in step with main: its
+ * conversations are main's, the rest (the sign-in included) its own. `wanted` as for `prepareClaudeHome`.
+ */
+export function prepareAntigravityHome(home: string, dir: string, force = false, wanted?: () => Promise<boolean>): Promise<void> {
+  return withHome(home, async () => {
+    if (wanted && !(await wanted())) return;
+    const last = lastSync.get(home);
+    if (!force && last && Date.now() - last < SYNC_TTL_MS) return;
+    const cli = join(dir, "antigravity-cli");
+    const main = join(mainAntigravityDir(), "antigravity-cli");
+    await moveConversationsToMain(cli, main);
+    await syncOverlay(cli, { main, shareDirs: ANTIGRAVITY_SHARED_DIRS, isPrivate: (name) => !ANTIGRAVITY_SHARED_DIRS.includes(name) });
+    lastSync.set(home, Date.now());
+  });
+}
+
+/**
+ * Copies the conversation folders `cli` has of its own, from before they were shared, into main's, a
+ * file of the same name there staying as it is, and keeps each beside as `<name>.bak-<time>`, so the
+ * sync can link it.
+ */
+async function moveConversationsToMain(cli: string, main: string): Promise<void> {
+  for (const name of ANTIGRAVITY_SHARED_DIRS) {
+    const own = join(cli, name);
+    if (!(await lstat(own).catch(() => null))?.isDirectory() || (await rmdir(own).then(() => true, () => false))) continue;
+    // Moved aside before anything is copied: Windows won't move it while agy has a file in it open,
+    // and it's tried again next sync.
+    const kept = `${own}.bak-${new Date().toISOString().replace(/[:.]/g, "-")}`;
+    try {
+      await rename(own, kept);
+    } catch (error) {
+      console.warn(`[ZeroSub] could not share ${name} with ${cli}`, error instanceof Error ? error.message : error);
+      continue;
+    }
+    await mkdir(join(main, name), { recursive: true, mode: 0o700 });
+    await cp(kept, join(main, name), { recursive: true, verbatimSymlinks: true, preserveTimestamps: true, force: false, errorOnExist: false });
+  }
 }
 
 // --------------------------------------------------------------------------- Grok
