@@ -50,8 +50,25 @@ describe("Antigravity with a missing or signed-out CLI login", () => {
   const cli = account({ id: "antigravity-main", family: "antigravity", kind: "main", home: null, signedIn: false });
   const input = {
     agentId: "old", family: "antigravity" as const, now: NOW, autoSwitch: true,
-    balanceNewAgents: false, portable: true, usageOf: () => null,
+    balanceNewAgents: false, portable: false, usageOf: () => null,
   };
+
+  it("uses the gateway for new agents and leaves an unrouted CLI conversation on its original launch environment", () => {
+    const state = stateWith([gateway]);
+    expect(chooseAccount(state, { ...input, reason: "create" })?.account.id).toBe(gateway.id);
+    expect(chooseAccount(state, { ...input, reason: "resume" })).toBeNull();
+    expect(chooseAccount(state, { ...input, reason: "import" })).toBeNull();
+  });
+
+  it("keeps older sessions on their recorded accounts and never moves a new agent onto the gateway by itself", () => {
+    const state = stateWith([cli, gateway], {
+      defaults: { ...emptyState().defaults, antigravity: cli.id },
+      sessions: { old: { accountId: gateway.id, family: "antigravity", openedAt: new Date(NOW).toISOString() } },
+    });
+    expect(chooseAccount(state, { ...input, reason: "create" })?.account.id).toBe(cli.id);
+    expect(chooseAccount(state, { ...input, reason: "resume" })?.account.id).toBe(gateway.id);
+    expect(chooseAccount(state, { ...input, agentId: "other", reason: "resume" })?.account.id).toBe(cli.id);
+  });
 
   it("opens new agents on a Google account rather than a gateway added before it when the CLI login can't take them", () => {
     const google = account({ id: "antigravity-google", family: "antigravity" });
