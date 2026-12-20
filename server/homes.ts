@@ -67,40 +67,55 @@ async function syncOverlay(home: string, spec: OverlaySpec): Promise<void> {
   // only changed or dropped when it points into main, as the ones made here do. One the user made elsewhere stays.
   const own = spec.own ?? ((await isOwnHome(home)) || (await isOwnMainHome(home)));
   const mains = [resolve(spec.main), await realpath(spec.main).catch(() => resolve(spec.main))];
-  const ours = async (link: string) => {
-    if (own) return true;
-    const raw = await readlink(link).catch(() => null);
-    if (raw === null) return false;
-    const pointsAt = resolve(home, raw);
-    return mains.some((main) => {
-      const inside = relative(main, pointsAt);
-      return inside !== "" && !inside.startsWith("..") && !isAbsolute(inside);
-    });
-  };
-
+  const ours: IsOurs = async (link) => own || (await linksInto(home, link, mains));
   for (const name of await readdir(spec.main)) {
     if (name === ".DS_Store" || spec.isPrivate(name)) continue;
-    const link = join(home, name);
-    // Point at the real file: Claude Code's atomic writer follows exactly one symlink, so linking to
-    // a dotfiles symlink in main would make it replace the user's symlink with a plain file.
-    const target = await realpath(join(spec.main, name)).catch(() => null);
-    if (!target) continue;
-    const current = await lstat(link).catch(() => null);
-    if (current) {
-      if (!current.isSymbolicLink()) continue; // Created here by the CLI; leave it alone.
-      if ((await readlink(link)) === target || !(await ours(link))) continue;
-      await unlink(link);
-    }
-    const targetStat = await stat(target).catch(() => null);
-    if (!targetStat) continue;
-    try {
-      await symlink(target, link, process.platform === "win32" && targetStat.isDirectory() ? "junction" : undefined);
-    } catch (error) {
-      console.warn(`[ZeroSub] could not share ${name} with ${home}`, error instanceof Error ? error.message : error);
-    }
+    await shareEntry(home, name, join(spec.main, name), ours);
   }
+  await dropDanglingLinks(home, ours);
+}
 
-  // Drop links whose target disappeared from main.
+/** Whether the link at `link` is one the sync may change or drop. */
+type IsOurs = (link: string) => Promise<boolean>;
+
+/** Whether the link at `link`, in `home`, points inside one of `mains`. */
+async function linksInto(home: string, link: string, mains: readonly string[]): Promise<boolean> {
+  const raw = await readlink(link).catch(() => null);
+  if (raw === null) return false;
+  const pointsAt = resolve(home, raw);
+  return mains.some((main) => {
+    const inside = relative(main, pointsAt);
+    return inside !== "" && !inside.startsWith("..") && !isAbsolute(inside);
+  });
+}
+
+/** Links `name` in `home` to main's `entry`, unless the home has its own there. */
+async function shareEntry(home: string, name: string, entry: string, ours: IsOurs): Promise<void> {
+  const link = join(home, name);
+  // Point at the real file: Claude Code's atomic writer follows exactly one symlink, so linking to
+  // a dotfiles symlink in main would make it replace the user's symlink with a plain file.
+  const target = await realpath(entry).catch(() => null);
+  if (!target) return;
+  const current = await lstat(link).catch(() => null);
+  if (current) {
+    if (!current.isSymbolicLink()) return; // Created here by the CLI; leave it alone.
+    if ((await readlink(link)) === target || !(await ours(link))) return;
+    await unlink(link);
+  }
+  await linkTo(target, link).catch((error: unknown) =>
+    console.warn(`[ZeroSub] could not share ${name} with ${home}`, error instanceof Error ? error.message : error),
+  );
+}
+
+/** Makes `link` point at `target`, a junction on Windows for a folder; nothing for a target that's gone. */
+async function linkTo(target: string, link: string): Promise<void> {
+  const targetStat = await stat(target).catch(() => null);
+  if (!targetStat) return;
+  await symlink(target, link, process.platform === "win32" && targetStat.isDirectory() ? "junction" : undefined);
+}
+
+/** Drops links in `home` whose target disappeared from main. */
+async function dropDanglingLinks(home: string, ours: IsOurs): Promise<void> {
   for (const name of await readdir(home)) {
     const link = join(home, name);
     const current = await lstat(link).catch(() => null);
@@ -1463,14 +1478,7 @@ async function shareAntigravityConfig(dir: string): Promise<void> {
  * sync can link it; an empty one just goes, and one that can't be copied stays. Says whether any went.
  */
 async function moveConversationsToMain(cli: string, main: string): Promise<boolean> {
-  const own: string[] = [];
-  let emptied = false;
-  for (const name of ANTIGRAVITY_SHARED_DIRS) {
-    const path = join(cli, name);
-    if (!(await lstat(path).catch(() => null))?.isDirectory()) continue;
-    if (await rmdir(path).then(() => true, () => false)) emptied = true;
-    else own.push(name);
-  }
+  const { own, emptied } = await ownConversationFolders(cli);
   // agy keeps a conversation's database open for its whole session: moved under it, the turns it
   // writes next would go to the copy kept aside, not to main's.
   if (own.length === 0 || (await conversationsOpen(cli))) return emptied;
@@ -1488,21 +1496,10 @@ async function moveConversationsToMain(cli: string, main: string): Promise<boole
       couldNot(name, error);
       continue;
     }
-    const copied: string[] = [];
     try {
-      await mkdir(join(main, name), { recursive: true, mode: 0o700 });
-      await cp(kept, join(main, name), {
-        recursive: true, verbatimSymlinks: true, preserveTimestamps: true, force: false, errorOnExist: false,
-        filter: async (_from, to) => {
-          if (!(await lstat(to).catch(() => null))) copied.push(to);
-          return true;
-        },
-      });
+      await copyIntoMain(kept, join(main, name));
     } catch (error) {
-      // Put back, so the sync links nothing to main's before a later one has copied it all. What this
-      // one copied goes too: the agent writes on in the folder put back, and a later copy keeps a file
-      // main already has.
-      for (const entry of copied.reverse()) await rm(entry, { recursive: true, force: true, maxRetries: 3 }).catch(() => undefined);
+      // Put back, so the sync links nothing to main's before a later one has copied it all.
       await rename(kept, path);
       couldNot(name, error);
       continue;
@@ -1510,6 +1507,44 @@ async function moveConversationsToMain(cli: string, main: string): Promise<boole
     moved = true;
   }
   return moved;
+}
+
+/**
+ * The conversation folders `cli` has of its own (real folders, not links) with something in them; an
+ * empty one is removed, so the sync can link it, and `emptied` says whether one was.
+ */
+async function ownConversationFolders(cli: string): Promise<{ own: string[]; emptied: boolean }> {
+  const own: string[] = [];
+  let emptied = false;
+  for (const name of ANTIGRAVITY_SHARED_DIRS) {
+    const path = join(cli, name);
+    if (!(await lstat(path).catch(() => null))?.isDirectory()) continue;
+    if (await rmdir(path).then(() => true, () => false)) emptied = true;
+    else own.push(name);
+  }
+  return { own, emptied };
+}
+
+/**
+ * Copies `from` into `to`, a file of the same name there staying as it is. When the copy fails, what
+ * it copied goes again (as far as it can): the agent writes on in the folder put back, and a later
+ * copy keeps a file main already has.
+ */
+async function copyIntoMain(from: string, to: string): Promise<void> {
+  const copied: string[] = [];
+  try {
+    await mkdir(to, { recursive: true, mode: 0o700 });
+    await cp(from, to, {
+      recursive: true, verbatimSymlinks: true, preserveTimestamps: true, force: false, errorOnExist: false,
+      filter: async (_from, entry) => {
+        if (!(await lstat(entry).catch(() => null))) copied.push(entry);
+        return true;
+      },
+    });
+  } catch (error) {
+    for (const entry of copied.reverse()) await rm(entry, { recursive: true, force: true, maxRetries: 3 }).catch(() => undefined);
+    throw error;
+  }
 }
 
 /**
