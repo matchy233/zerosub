@@ -181,13 +181,23 @@ async function moveFolder(from: string, to: string): Promise<boolean> {
   return true;
 }
 
-/** Deletes a folder whose top level may link into main: the links go first, never followed. */
+/**
+ * Deletes a folder whose links, at any depth, may point into main or the user's dotfiles: every link
+ * (a Windows junction too) is unlinked first and never followed, so the delete can't depend on how
+ * the runtime's recursive `rm` treats one.
+ */
 async function removeTree(folder: string): Promise<void> {
+  await unlinkLinks(folder);
+  await rm(folder, { recursive: true, force: true });
+}
+
+async function unlinkLinks(folder: string): Promise<void> {
   for (const name of await readdir(folder).catch(() => [] as string[])) {
     const path = join(folder, name);
-    if ((await lstat(path).catch(() => null))?.isSymbolicLink()) await unlink(path).catch(() => undefined);
+    const entry = await lstat(path).catch(() => null);
+    if (entry?.isSymbolicLink()) await unlink(path).catch(() => undefined);
+    else if (entry?.isDirectory()) await unlinkLinks(path);
   }
-  await rm(folder, { recursive: true, force: true });
 }
 
 

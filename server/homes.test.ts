@@ -662,6 +662,31 @@ describe("removeHome", () => {
     expect(await readFile(join(main, "projects", "conversation.jsonl"), "utf8")).toBe("keep");
   });
 
+  it("never deletes what links deeper inside the home point at", async () => {
+    process.env.PASEO_HOME = root;
+    const main = join(root, "main", ".gemini", "config");
+    const agents = join(root, "main", ".agents");
+    const home = join(root, "zerosub", "homes", "antigravity-x");
+    const dirLink = process.platform === "win32" ? "junction" : undefined;
+    await mkdir(join(main, "skills"), { recursive: true });
+    await writeFile(join(main, "hooks.json"), "{}");
+    await mkdir(join(agents, "skills", "review"), { recursive: true });
+    await writeFile(join(agents, "skills", "review", "SKILL.md"), "keep");
+    await writeFile(join(agents, "AGENTS.md"), "keep");
+    await mkdir(join(home, ".gemini", "antigravity-cli", "skills"), { recursive: true });
+    await symlink(main, join(home, ".gemini", "config"), dirLink);
+    await symlink(join(agents, "skills"), join(home, ".gemini", "antigravity-cli", "skills", "shared"), dirLink);
+    await symlink(join(agents, "AGENTS.md"), join(home, ".gemini", "AGENTS.md"));
+
+    await removeHome(home);
+
+    expect(await lstat(home).catch(() => null)).toBeNull();
+    expect(await readFile(join(main, "hooks.json"), "utf8")).toBe("{}");
+    expect(await readdir(main)).toEqual(["hooks.json", "skills"]);
+    expect(await readFile(join(agents, "skills", "review", "SKILL.md"), "utf8")).toBe("keep");
+    expect(await readFile(join(agents, "AGENTS.md"), "utf8")).toBe("keep");
+  });
+
   it("refuses anything outside zerosub's homes directory", async () => {
     process.env.PASEO_HOME = root;
     const outside = join(root, "elsewhere");
