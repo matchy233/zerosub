@@ -1456,7 +1456,7 @@ async function moveConversationsToMain(cli: string, main: string): Promise<boole
       // Put back, so the sync links nothing to main's before a later one has copied it all. What this
       // one copied goes too: the agent writes on in the folder put back, and a later copy keeps a file
       // main already has.
-      for (const entry of copied.reverse()) await rm(entry, { recursive: true, force: true });
+      for (const entry of copied.reverse()) await rm(entry, { recursive: true, force: true, maxRetries: 3 }).catch(() => undefined);
       await rename(kept, path);
       couldNot(name, error);
       continue;

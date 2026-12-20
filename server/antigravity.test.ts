@@ -674,6 +674,45 @@ describe("Antigravity accounts", () => {
     }
   });
 
+  it.skipIf(process.platform !== "linux" || process.getuid?.() === 0)("puts an account's own conversations back even when what the failed copy left in main can't be removed", async () => {
+    const root = await mkdtemp(join(tmpdir(), "zerosub-agy-stuck-"));
+    vi.stubEnv("PASEO_HOME", root);
+    vi.stubEnv("HOME", root);
+    const adapter = new AntigravityAdapter();
+    const home = join(homesDir(), "antigravity-000000000001");
+    const cli = join(home, ".gemini", "antigravity-cli");
+    const shared = join(root, ".gemini", "antigravity-cli", "brain");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      await mkdir(join(cli, "brain"), { recursive: true });
+      // tmpfs lists the newest first: `kept-open` is copied, then `unreadable` fails the copy.
+      await writeFile(join(cli, "brain", "unreadable.pb"), "unreadable");
+      await chmod(join(cli, "brain", "unreadable.pb"), 0o000);
+      await mkdir(join(cli, "brain", "kept-open"));
+      await writeFile(join(cli, "brain", "kept-open", "plan.md"), "plan");
+      // Its copy in main ends up read-only too, so removing what was copied fails (as EBUSY would on Windows).
+      await chmod(join(cli, "brain", "kept-open"), 0o555);
+
+      await adapter.prepareHome(home);
+
+      expect(warn).toHaveBeenCalled();
+      expect((await lstat(join(cli, "brain"))).isSymbolicLink()).toBe(false);
+      expect((await readdir(join(cli, "brain"))).sort()).toEqual(["kept-open", "unreadable.pb"]);
+      expect((await readdir(cli)).filter((name) => name.includes(".bak-"))).toEqual([]);
+    } finally {
+      warn.mockRestore();
+      const unlock = async (dir: string): Promise<void> => {
+        await chmod(dir, 0o755).catch(() => undefined);
+        for (const entry of await readdir(dir, { withFileTypes: true }).catch(() => [])) {
+          if (entry.isDirectory()) await unlock(join(dir, entry.name));
+        }
+      };
+      await unlock(root);
+      vi.unstubAllEnvs();
+      await rm(root, { recursive: true, force: true, maxRetries: 5 });
+    }
+  });
+
   it.skipIf(process.platform !== "linux")("waits to share an account's own conversations while a process has one open", async () => {
     const root = await mkdtemp(join(tmpdir(), "zerosub-agy-running-"));
     vi.stubEnv("PASEO_HOME", root);
