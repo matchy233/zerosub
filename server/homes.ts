@@ -1089,28 +1089,35 @@ export async function claudeSessionsShared(home: string): Promise<boolean> {
 export function shareClaudeSessions(home: string, share: boolean, wanted?: () => Promise<boolean>): Promise<void> {
   return withHome(home, async () => {
     await stillWanted(wanted);
-    const sessions = join(home, "sessions");
-    const main = join(mainClaudeDir(), "sessions");
     await mkdir(home, { recursive: true, mode: 0o700 });
-    await mkdir(main, { recursive: true, mode: 0o700 });
-    const target = await realpath(main);
-    const current = await lstat(sessions).catch(() => null);
-    const linked = current?.isSymbolicLink() ? (await realpath(sessions).catch(() => null)) === target : false;
-    if (current?.isSymbolicLink() && !linked) throw new Error(`${sessions} is a link to another folder. Remove it by hand first.`);
-    if (share) {
-      if (linked) return;
-      if (current && !current.isDirectory()) throw new Error(`${sessions} isn't a folder. Remove it by hand first.`);
-      if (current && !(await rmdir(sessions).then(() => true, () => false))) {
-        await cp(sessions, target, { recursive: true, verbatimSymlinks: true, preserveTimestamps: true, force: false, errorOnExist: false });
-        await rename(sessions, `${sessions}.bak-${new Date().toISOString().replace(/[:.]/g, "-")}`);
-      }
-      await symlink(target, sessions, process.platform === "win32" ? "junction" : undefined);
-    } else {
-      if (!linked) return;
-      await unlink(sessions);
-      await mkdir(sessions, { mode: 0o700 });
-    }
+    await shareFolder(join(home, "sessions"), join(mainClaudeDir(), "sessions"), share);
   });
+}
+
+/**
+ * Makes `path` a link to `main` (or, unshared, an empty folder again), under the home's lock. A folder
+ * that was there has its contents copied into main's first, a file of the same name there staying as
+ * it is, and is kept beside the link as `<path>.bak-<time>`.
+ */
+async function shareFolder(path: string, main: string, share: boolean): Promise<void> {
+  await mkdir(main, { recursive: true, mode: 0o700 });
+  const target = await realpath(main);
+  const current = await lstat(path).catch(() => null);
+  const linked = current?.isSymbolicLink() ? (await realpath(path).catch(() => null)) === target : false;
+  if (current?.isSymbolicLink() && !linked) throw new Error(`${path} is a link to another folder. Remove it by hand first.`);
+  if (share) {
+    if (linked) return;
+    if (current && !current.isDirectory()) throw new Error(`${path} isn't a folder. Remove it by hand first.`);
+    if (current && !(await rmdir(path).then(() => true, () => false))) {
+      await cp(path, target, { recursive: true, verbatimSymlinks: true, preserveTimestamps: true, force: false, errorOnExist: false });
+      await rename(path, `${path}.bak-${new Date().toISOString().replace(/[:.]/g, "-")}`);
+    }
+    await symlink(target, path, process.platform === "win32" ? "junction" : undefined);
+  } else {
+    if (!linked) return;
+    await unlink(path);
+    await mkdir(path, { mode: 0o700 });
+  }
 }
 
 // --------------------------------------------------------------------------- Claude config folders of their own
