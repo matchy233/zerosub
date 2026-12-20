@@ -1,17 +1,17 @@
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { EventEmitter, once } from "node:events";
-import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { connect as tlsConnect, type TLSSocket } from "node:tls";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { shownFamilies } from "../shared/model";
 import { preferences } from "../shared/preferences";
 import { missingAdapter, type Identity } from "./adapter";
 import { AntigravityAdapter, AntigravityLogin, antigravityConversationId, antigravityEmail, copyAntigravityConversation, parseAntigravityUsage, signedInAntigravityEmail } from "./antigravity";
 import { antigravityBinary } from "./binaries";
 import { acpCommand, familiesFromConfig } from "./families";
-import { forgetSyncs } from "./homes";
+import { forgetSyncs, removeHome } from "./homes";
 import { detectAntigravityLimit } from "./limits";
 import { homesDir, shownPath } from "./paths";
 import { run } from "./process";
@@ -599,6 +599,115 @@ describe("Antigravity accounts", () => {
       vi.unstubAllEnvs();
       await rm(root, { recursive: true, force: true, maxRetries: 5 });
     }
+  });
+
+  describe.skipIf(process.platform !== "linux" && process.platform !== "win32")("the CLI login's global configuration", () => {
+    const dirLink = process.platform === "win32" ? "junction" : undefined;
+    let root: string;
+    let main: string;
+    let agents: string;
+    let warn: ReturnType<typeof vi.spyOn>;
+
+    beforeEach(async () => {
+      root = await mkdtemp(join(tmpdir(), "zerosub-agy-config-"));
+      vi.stubEnv("PASEO_HOME", root);
+      vi.stubEnv("HOME", root);
+      vi.stubEnv("USERPROFILE", root);
+      main = join(root, ".gemini");
+      agents = join(root, ".agents");
+      // The user's `~/.gemini`, its rules and skills kept in dotfiles as `~/.gemini/config` links to.
+      await mkdir(join(main, "config", "plugins", "gdrive"), { recursive: true });
+      await writeFile(join(main, "config", "hooks.json"), '{"reply-language":{}}');
+      await writeFile(join(main, "config", "config.json"), '{"userSettings":{"fontSize":16}}');
+      await mkdir(join(agents, "skills", "review"), { recursive: true });
+      await writeFile(join(agents, "skills", "review", "SKILL.md"), "review skill");
+      await writeFile(join(agents, "AGENTS.md"), "global rules");
+      await symlink(join(agents, "skills"), join(main, "config", "skills"), dirLink);
+      await symlink(join(agents, "AGENTS.md"), join(main, "AGENTS.md"));
+      await writeFile(join(main, "GEMINI.md"), "gemini rules");
+      await writeFile(join(main, "oauth_creds.json"), "the Gemini CLI's sign-in");
+      await mkdir(join(main, "antigravity-cli", "themes"), { recursive: true });
+      await writeFile(join(main, "antigravity-cli", "keybindings.json"), "[]");
+      await writeFile(join(main, "antigravity-cli", "settings.json"), '{"model":"Gemini 4 Neon"}');
+      await writeFile(join(main, "antigravity-cli", "antigravity-oauth-token"), "the CLI login's sign-in");
+      warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    });
+
+    afterEach(async () => {
+      warn.mockRestore();
+      vi.unstubAllEnvs();
+      await rm(root, { recursive: true, force: true, maxRetries: 5 });
+    });
+
+    it("gives an added account the hooks, rules, skills and settings of ~/.gemini, and keeps its sign-in its own", async () => {
+      const home = join(homesDir(), "antigravity-000000000001");
+      const dir = join(home, ".gemini");
+      await new AntigravityAdapter().prepareHome(home);
+
+      expect(await readFile(join(dir, "config", "hooks.json"), "utf8")).toBe('{"reply-language":{}}');
+      expect(await readFile(join(dir, "config", "skills", "review", "SKILL.md"), "utf8")).toBe("review skill");
+      expect(await readFile(join(dir, "AGENTS.md"), "utf8")).toBe("global rules");
+      expect(await readFile(join(dir, "GEMINI.md"), "utf8")).toBe("gemini rules");
+      expect(await readFile(join(dir, "antigravity-cli", "keybindings.json"), "utf8")).toBe("[]");
+      expect((await stat(join(dir, "antigravity-cli", "themes"))).isDirectory()).toBe(true);
+      // agy replaces a linked file when it saves one, so the folder is shared: what it saves lands in main's.
+      await writeFile(join(dir, "config", "mcp_config.json"), '{"mcpServers":{}}');
+      expect(await readFile(join(main, "config", "mcp_config.json"), "utf8")).toBe('{"mcpServers":{}}');
+      expect(await readdir(dir)).not.toContain("oauth_creds.json");
+      expect(await readdir(join(dir, "antigravity-cli"))).not.toContain("settings.json");
+      expect(await readdir(join(dir, "antigravity-cli"))).not.toContain("antigravity-oauth-token");
+      expect(warn).not.toHaveBeenCalled();
+    });
+
+    it("shares the configuration folder agy made in an account before, keeping it beside as a backup", async () => {
+      const home = join(homesDir(), "antigravity-000000000001");
+      const own = join(home, ".gemini", "config");
+      await mkdir(join(own, "projects"), { recursive: true });
+      await writeFile(join(own, "config.json"), '{"plugins":{"swarm":{"enabled":true}}}');
+      await writeFile(join(own, "mcp_config.json"), "");
+      await writeFile(join(own, "projects", "default-cli-project.json"), "{}");
+
+      await new AntigravityAdapter().prepareHome(home);
+
+      expect(await readFile(join(own, "hooks.json"), "utf8")).toBe('{"reply-language":{}}');
+      expect(await readFile(join(main, "config", "config.json"), "utf8")).toBe('{"userSettings":{"fontSize":16}}');
+      const kept = (await readdir(join(home, ".gemini"))).filter((name) => name.startsWith("config.bak-"));
+      expect(kept).toHaveLength(1);
+      expect(await readFile(join(home, ".gemini", kept[0]!, "config.json"), "utf8")).toBe('{"plugins":{"swarm":{"enabled":true}}}');
+      expect(warn).not.toHaveBeenCalled();
+    });
+
+    it("leaves what an added folder has of its own as it is, and adds what it lacks", async () => {
+      const folder = join(root, "work-agy");
+      await mkdir(join(folder, "antigravity-cli"), { recursive: true });
+      await mkdir(join(folder, "config"));
+      await writeFile(join(folder, "config", "hooks.json"), "its own hooks");
+      await writeFile(join(folder, "GEMINI.md"), "its own rules");
+      const elsewhere = join(root, "elsewhere-keybindings.json");
+      await writeFile(elsewhere, "its own keys");
+      await symlink(elsewhere, join(folder, "antigravity-cli", "keybindings.json"));
+
+      await new AntigravityAdapter().prepareHome(folder);
+
+      expect((await lstat(join(folder, "config"))).isSymbolicLink()).toBe(false);
+      expect(await readFile(join(folder, "config", "hooks.json"), "utf8")).toBe("its own hooks");
+      expect(await readFile(join(folder, "GEMINI.md"), "utf8")).toBe("its own rules");
+      expect(await readFile(join(folder, "antigravity-cli", "keybindings.json"), "utf8")).toBe("its own keys");
+      expect(await readFile(join(folder, "AGENTS.md"), "utf8")).toBe("global rules");
+      expect((await readdir(folder)).filter((name) => name.includes(".bak-"))).toEqual([]);
+    });
+
+    it("never touches ~/.gemini or the dotfiles when the account is removed", async () => {
+      const home = join(homesDir(), "antigravity-000000000001");
+      await new AntigravityAdapter().prepareHome(home);
+      await removeHome(home);
+
+      expect(await lstat(home).catch(() => null)).toBeNull();
+      expect(await readFile(join(main, "config", "hooks.json"), "utf8")).toBe('{"reply-language":{}}');
+      expect(await readFile(join(agents, "skills", "review", "SKILL.md"), "utf8")).toBe("review skill");
+      expect(await readFile(join(agents, "AGENTS.md"), "utf8")).toBe("global rules");
+      expect(await readFile(join(main, "GEMINI.md"), "utf8")).toBe("gemini rules");
+    });
   });
 
   it.skipIf(process.platform !== "linux" || process.getuid?.() === 0)("shares an account's own conversations once they can be moved, never losing one meanwhile", async () => {

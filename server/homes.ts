@@ -20,6 +20,8 @@ interface OverlaySpec {
   /** Directories created in main up front so they are shared rather than created per account. */
   shareDirs: readonly string[];
   isPrivate(name: string): boolean;
+  /** Whether the folder is ZeroSub's own; by default, when it's an account's home itself. */
+  own?: boolean;
 }
 
 const SYNC_TTL_MS = 30_000;
@@ -63,7 +65,7 @@ async function syncOverlay(home: string, spec: OverlaySpec): Promise<void> {
   for (const directory of spec.shareDirs) await mkdir(join(spec.main, directory), { recursive: true });
   // A home that isn't ZeroSub's own (see `isOwnHome`, `isOwnMainHome`) is the user's: a link there is
   // only changed or dropped when it points into main, as the ones made here do. One the user made elsewhere stays.
-  const own = (await isOwnHome(home)) || (await isOwnMainHome(home));
+  const own = spec.own ?? ((await isOwnHome(home)) || (await isOwnMainHome(home)));
   const mains = [resolve(spec.main), await realpath(spec.main).catch(() => resolve(spec.main))];
   const ours = async (link: string) => {
     if (own) return true;
@@ -1409,10 +1411,21 @@ export async function codexSqliteHome(): Promise<string | null> {
 /** What agy keeps a conversation in, by its ID: shared, so an agent reopens on another account with it. */
 const ANTIGRAVITY_SHARED_DIRS = ["conversations", "brain", "annotations"];
 
+/** The user's own settings in `antigravity-cli`; `settings.json` stays per account (its sign-in method and model). */
+const ANTIGRAVITY_SHARED_CLI = [...ANTIGRAVITY_SHARED_DIRS, "keybindings.json", "themes", "skills"];
+
+/**
+ * What agy reads from the `--gemini_dir` itself, for every product: the global rules and `config`,
+ * agy's shared configuration folder (hooks, skills, rules, workflows, plugins, MCP servers, permission
+ * grants). The rest there is another product's or another CLI's (the Gemini CLI's sign-in, say).
+ */
+const ANTIGRAVITY_SHARED_ROOT = ["config", "GEMINI.md", "AGENTS.md"];
+
 /**
  * Brings an Antigravity folder (`dir`, the `--gemini_dir` of `home`) in step with main: its
- * conversations are main's, the rest (the sign-in included) its own. Conversations it has of its own
- * are moved to main's once none is open. `wanted` as for `prepareClaudeHome`.
+ * conversations and the user's configuration are main's, the rest (the sign-in included) its own.
+ * Conversations it has of its own are moved to main's once none is open. A folder added as it was
+ * keeps what it has of its own and only gets what it lacks. `wanted` as for `prepareClaudeHome`.
  */
 export function prepareAntigravityHome(home: string, dir: string, force = false, wanted?: () => Promise<boolean>): Promise<void> {
   return withHome(home, async () => {
@@ -1423,9 +1436,25 @@ export function prepareAntigravityHome(home: string, dir: string, force = false,
     const moved = await moveConversationsToMain(cli, main);
     const last = lastSync.get(home);
     if (!moved && !force && last && Date.now() - last < SYNC_TTL_MS) return;
-    await syncOverlay(cli, { main, shareDirs: ANTIGRAVITY_SHARED_DIRS, isPrivate: (name) => !ANTIGRAVITY_SHARED_DIRS.includes(name) });
+    const own = await isOwnHome(home);
+    if (own) await shareAntigravityConfig(dir);
+    await syncOverlay(dir, { main: mainAntigravityDir(), shareDirs: ["config"], isPrivate: (name) => !ANTIGRAVITY_SHARED_ROOT.includes(name), own });
+    await syncOverlay(cli, { main, shareDirs: ANTIGRAVITY_SHARED_DIRS, isPrivate: (name) => !ANTIGRAVITY_SHARED_CLI.includes(name) });
     lastSync.set(home, Date.now());
   });
+}
+
+/**
+ * Links a ZeroSub account's `config` to main's as a whole: agy saves `config.json` and
+ * `mcp_config.json` by replacing the file, so a link to each would become the account's own copy at
+ * its first save. The folder agy made there before is kept as `config.bak-<time>`; one Windows won't
+ * move while agy has a file in it open is tried again next sync.
+ */
+async function shareAntigravityConfig(dir: string): Promise<void> {
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  await shareFolder(join(dir, "config"), join(mainAntigravityDir(), "config"), true).catch((error: unknown) =>
+    console.warn(`[ZeroSub] could not share ${join(dir, "config")}`, error instanceof Error ? error.message : error),
+  );
 }
 
 /**
