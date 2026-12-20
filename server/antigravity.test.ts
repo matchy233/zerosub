@@ -1,6 +1,6 @@
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { EventEmitter, once } from "node:events";
-import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, unlink, utimes, writeFile } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { connect as tlsConnect, type TLSSocket } from "node:tls";
@@ -695,6 +695,25 @@ describe("Antigravity accounts", () => {
       expect(await readFile(join(folder, "antigravity-cli", "keybindings.json"), "utf8")).toBe("its own keys");
       expect(await readFile(join(folder, "AGENTS.md"), "utf8")).toBe("global rules");
       expect((await readdir(folder)).filter((name) => name.includes(".bak-"))).toEqual([]);
+    });
+
+    it("looks at ~/.gemini again only after a while, but at once when agy made a conversation folder of its own", async () => {
+      const home = join(homesDir(), "antigravity-000000000001");
+      const cli = join(home, ".gemini", "antigravity-cli");
+      const adapter = new AntigravityAdapter();
+      await rm(join(main, "GEMINI.md"));
+      await adapter.prepareHome(home);
+
+      await writeFile(join(main, "GEMINI.md"), "new rules");
+      await adapter.prepareHome(home);
+      expect(await lstat(join(home, ".gemini", "GEMINI.md")).catch(() => null)).toBeNull();
+
+      // agy made an empty `brain` in place of the link: it's linked again right away, and the rest synced.
+      await unlink(join(cli, "brain"));
+      await mkdir(join(cli, "brain"));
+      await adapter.prepareHome(home);
+      expect((await lstat(join(cli, "brain"))).isSymbolicLink()).toBe(true);
+      expect(await readFile(join(home, ".gemini", "GEMINI.md"), "utf8")).toBe("new rules");
     });
 
     it("never touches ~/.gemini or the dotfiles when the account is removed", async () => {

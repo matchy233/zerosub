@@ -1442,7 +1442,7 @@ const ANTIGRAVITY_SHARED_ROOT = ["config", "GEMINI.md", "AGENTS.md"];
  * Conversations it has of its own are moved to main's once none is open. A folder added as it was
  * keeps what it has of its own and only gets what it lacks. `wanted` as for `prepareClaudeHome`.
  */
-export function prepareAntigravityHome(home: string, dir: string, force = false, wanted?: () => Promise<boolean>): Promise<void> {
+export function prepareAntigravityHome(home: string, dir: string, force: boolean, wanted?: () => Promise<boolean>): Promise<void> {
   return withHome(home, async () => {
     if (wanted && !(await wanted())) return;
     const cli = join(dir, "antigravity-cli");
