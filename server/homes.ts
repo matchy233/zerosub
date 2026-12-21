@@ -1,5 +1,7 @@
 import { cp, lstat, mkdir, readFile, readdir, readlink, realpath, rename, rm, rmdir, stat, symlink, unlink, writeFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
+import { promisify } from "node:util";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { ApiKeyKind, ApiSummary, Family, TrafficSwitches } from "../shared/model";
 import { AZURE_FILE, isAzureHome, syncAzureConfig } from "./azure";
@@ -97,21 +99,68 @@ async function shareEntry(home: string, name: string, entry: string, ours: IsOur
   const target = await realpath(entry).catch(() => null);
   if (!target) return;
   const current = await lstat(link).catch(() => null);
+  const couldNot = (error: unknown) =>
+    console.warn(`[ZeroSub] could not share ${name} with ${home}`, error instanceof Error ? error.message : error);
   if (current) {
     if (!current.isSymbolicLink()) return; // Created here by the CLI; leave it alone.
-    if ((await readlink(link)) === target || !(await ours(link))) return;
+    if ((await readlink(link)) === target) return replaceJunction(target, link).catch(couldNot);
+    if (!(await ours(link))) return;
     await unlink(link);
   }
-  await linkTo(target, link).catch((error: unknown) =>
-    console.warn(`[ZeroSub] could not share ${name} with ${home}`, error instanceof Error ? error.message : error),
-  );
+  await linkTo(target, link).catch(couldNot);
 }
 
-/** Makes `link` point at `target`, a junction on Windows for a folder; nothing for a target that's gone. */
+/** Makes `link` point at `target` (see `linkFolder` for a folder); nothing for a target that's gone. */
 async function linkTo(target: string, link: string): Promise<void> {
   const targetStat = await stat(target).catch(() => null);
   if (!targetStat) return;
-  await symlink(target, link, process.platform === "win32" && targetStat.isDirectory() ? "junction" : undefined);
+  await (targetStat.isDirectory() ? linkFolder(target, link) : symlink(target, link));
+}
+
+/**
+ * Links `link` to the folder `target`. On Windows that's a directory symlink where the user may make
+ * one (Developer Mode or admin), else a junction: a relative link inside a folder reached through a
+ * junction resolves from the junction's place, so `~/.gemini/config/skills` linked by dotfiles as
+ * `..\..\.agents\skills` is missing behind one.
+ */
+async function linkFolder(target: string, link: string): Promise<void> {
+  if (process.platform !== "win32") return symlink(target, link);
+  try {
+    await symlink(target, link, "dir");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EPERM") throw error;
+    await symlink(target, link, "junction");
+  }
+  checkedFolderLinks.add(resolve(link));
+}
+
+/** Folder links known to be as `linkFolder` makes them, so `replaceJunction` asks Windows about each once. */
+const checkedFolderLinks = new Set<string>();
+
+/** `IO_REPARSE_TAG_MOUNT_POINT`, a junction's tag, as `fsutil reparsepoint query` prints it. */
+const JUNCTION_TAG = "0xa0000003";
+
+/**
+ * Remakes a junction at `link`, to the folder `target`, as a directory symlink when Windows allows
+ * one (see `linkFolder`). Node's `lstat` and `readlink` can't tell the two apart, so `fsutil` does.
+ */
+async function replaceJunction(target: string, link: string): Promise<void> {
+  const key = resolve(link);
+  if (process.platform !== "win32" || checkedFolderLinks.has(key)) return;
+  checkedFolderLinks.add(key);
+  if (!(await stat(link).catch(() => null))?.isDirectory()) return;
+  const query = await promisify(execFile)("fsutil", ["reparsepoint", "query", link], { windowsHide: true }).catch(() => null);
+  if (!query?.stdout.includes(JUNCTION_TAG)) return;
+  const next = `${link}.zerosub-link`;
+  await unlink(next).catch(() => undefined);
+  try {
+    await symlink(target, next, "dir");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EPERM") return;
+    throw error;
+  }
+  await unlink(link);
+  await rename(next, link);
 }
 
 /** Drops links in `home` whose target disappeared from main. */
@@ -1123,13 +1172,13 @@ async function shareFolder(path: string, main: string, share: boolean): Promise<
   const linked = current?.isSymbolicLink() ? (await realpath(path).catch(() => null)) === target : false;
   if (current?.isSymbolicLink() && !linked) throw new Error(`${path} is a link to another folder. Remove it by hand first.`);
   if (share) {
-    if (linked) return;
+    if (linked) return replaceJunction(target, path);
     if (current && !current.isDirectory()) throw new Error(`${path} isn't a folder. Remove it by hand first.`);
     if (current && !(await rmdir(path).then(() => true, () => false))) {
       await cp(path, target, { recursive: true, verbatimSymlinks: true, preserveTimestamps: true, force: false, errorOnExist: false });
       await rename(path, `${path}.bak-${new Date().toISOString().replace(/[:.]/g, "-")}`);
     }
-    await symlink(target, path, process.platform === "win32" ? "junction" : undefined);
+    await linkFolder(target, path);
   } else {
     if (!linked) return;
     await unlink(path);

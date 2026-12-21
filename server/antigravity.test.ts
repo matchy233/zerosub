@@ -602,7 +602,6 @@ describe("Antigravity accounts", () => {
   });
 
   describe.skipIf(process.platform !== "linux" && process.platform !== "win32")("the CLI login's global configuration", () => {
-    const dirLink = process.platform === "win32" ? "junction" : undefined;
     let root: string;
     let main: string;
     let agents: string;
@@ -622,7 +621,8 @@ describe("Antigravity accounts", () => {
       await mkdir(join(agents, "skills", "review"), { recursive: true });
       await writeFile(join(agents, "skills", "review", "SKILL.md"), "review skill");
       await writeFile(join(agents, "AGENTS.md"), "global rules");
-      await symlink(join(agents, "skills"), join(main, "config", "skills"), dirLink);
+      // Relative, as chezmoi makes it: through a junction it would resolve from the account's folder.
+      await symlink(join("..", "..", ".agents", "skills"), join(main, "config", "skills"), "dir");
       await symlink(join(agents, "AGENTS.md"), join(main, "AGENTS.md"));
       await writeFile(join(main, "GEMINI.md"), "gemini rules");
       await writeFile(join(main, "oauth_creds.json"), "the Gemini CLI's sign-in");
@@ -695,6 +695,20 @@ describe("Antigravity accounts", () => {
       expect(await readFile(join(folder, "antigravity-cli", "keybindings.json"), "utf8")).toBe("its own keys");
       expect(await readFile(join(folder, "AGENTS.md"), "utf8")).toBe("global rules");
       expect((await readdir(folder)).filter((name) => name.includes(".bak-"))).toEqual([]);
+    });
+
+    it.skipIf(process.platform !== "win32")("replaces a junction an account's config was linked with before, so relative links inside resolve", async () => {
+      const home = join(homesDir(), "antigravity-000000000001");
+      const dir = join(home, ".gemini");
+      await mkdir(dir, { recursive: true });
+      await symlink(join(main, "config"), join(dir, "config"), "junction");
+      await expect(readdir(join(dir, "config", "skills"))).rejects.toThrow();
+
+      await new AntigravityAdapter().prepareHome(home);
+
+      expect(await readFile(join(dir, "config", "skills", "review", "SKILL.md"), "utf8")).toBe("review skill");
+      expect((await readdir(dir)).filter((name) => name.startsWith("config."))).toEqual([]);
+      expect(warn).not.toHaveBeenCalled();
     });
 
     it("looks at ~/.gemini again only after a while, but at once when agy made a conversation folder of its own", async () => {
