@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { geminiDir } from "./antigravity";
 import { idSuffix, kindName, slug, type LauncherKind } from "./launchers";
-import { dataDir, homesDir, inHomesDir, launcherDir, mainAntigravityDir, mainClaudeDir, mainCodexHome, mainConfigHome, mainCursorConfigDir, mainGrokHome, mainPiDir, piLauncherDir, shownPath } from "./paths";
+import { dataDir, homesDir, inHomesDir, isSameEntry, launcherDir, mainAntigravityDir, mainClaudeDir, mainCodexHome, mainConfigHome, mainCursorConfigDir, mainGrokHome, mainPiDir, piLauncherDir, shownPath } from "./paths";
 import type { Homes, StoredAccount } from "./state";
 
 /** The families whose added accounts' homes ZeroSub keeps outside its own folder: Claude's and Pi's. */
@@ -149,17 +149,13 @@ export async function chooseImportedAntigravityHome(input: string, accounts: rea
   const entry = await stat(home).catch(() => null);
   if (!entry) throw new Error(`There's no folder at ${shown}.`);
   if (!entry.isDirectory()) throw new Error(`${shown} is a file, not a folder.`);
-  // The folder agy runs on may be a link to the CLI login's, and so may the `antigravity-cli` in it, which
-  // holds the sign-in that removing the account can delete.
-  const runsOn = await geminiDir(home);
-  const cli = join(runsOn, "antigravity-cli");
-  const mainCli = join(cliHome, "antigravity-cli");
-  const find = (path: string) => stat(path).catch(() => null);
-  for (const [path, cliPath] of [[runsOn, cliHome], [cli, mainCli], [join(home, "antigravity-cli"), mainCli]] as const) {
-    const [target, cliEntry] = [await find(path), await find(cliPath)];
-    if (target && cliEntry && target.dev === cliEntry.dev && target.ino === cliEntry.ino) throw new Error(cliFolder);
+  // Both folders agy may run on (see `geminiDir`): it goes over to `.gemini` once the folder's own
+  // `antigravity-cli` is gone. Either may be a link to the CLI login's, and so may the `antigravity-cli`
+  // in it, which holds the sign-in that removing the account can delete.
+  for (const folder of [home, join(home, ".gemini")]) {
+    if (await isSameEntry(folder, cliHome) || await isSameEntry(join(folder, "antigravity-cli"), join(cliHome, "antigravity-cli"))) throw new Error(cliFolder);
   }
-  if (!(await find(cli))?.isDirectory()) throw new Error(`${notAntigravity}: there's no antigravity-cli folder in it. ${example}`);
+  if (!(await stat(join(await geminiDir(home), "antigravity-cli")).catch(() => null))?.isDirectory()) throw new Error(`${notAntigravity}: there's no antigravity-cli folder in it. ${example}`);
   return home;
 }
 

@@ -1,4 +1,4 @@
-import { lstat, realpath } from "node:fs/promises";
+import { lstat, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
@@ -54,6 +54,12 @@ export function mainClaudeGlobalConfig(): string {
 export function mainCodexHome(): string {
   const configured = process.env.CODEX_HOME?.trim();
   return configured ? resolve(configured) : join(homedir(), ".codex");
+}
+
+/** Whether both paths lead to the same file or folder, links followed. */
+export async function isSameEntry(path: string, other: string): Promise<boolean> {
+  const [entry, otherEntry] = await Promise.all([path, other].map((each) => stat(each).catch(() => null)));
+  return !!entry && !!otherEntry && entry.dev === otherEntry.dev && entry.ino === otherEntry.ino;
 }
 
 /** agy's own folder, its default `--gemini_dir`: `~/.gemini`. */

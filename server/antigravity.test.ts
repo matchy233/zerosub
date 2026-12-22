@@ -1426,6 +1426,28 @@ describe("Antigravity accounts", () => {
     }
   });
 
+  it("never signs the CLI login out through an account's folder that links to it", async () => {
+    const root = await mkdtemp(join(tmpdir(), "zerosub-agy-logout-"));
+    vi.stubEnv("HOME", root);
+    vi.stubEnv("USERPROFILE", root);
+    const cli = join(root, ".gemini", "antigravity-cli");
+    const names = ["antigravity-oauth-token", "antigravity-oauth-token-unified", "antigravity-oauth-token-unified-session"];
+    try {
+      await mkdir(cli, { recursive: true });
+      for (const name of names) await writeFile(join(cli, name), "fixture");
+      const [linked, linkedCli] = [join(root, "linked"), join(root, "linked-cli")];
+      await mkdir(linked);
+      await symlink(join(root, ".gemini"), join(linked, ".gemini"), "junction");
+      await mkdir(join(linkedCli, ".gemini"), { recursive: true });
+      await symlink(cli, join(linkedCli, ".gemini", "antigravity-cli"), "junction");
+      for (const folder of [linked, linkedCli]) await expect(new AntigravityAdapter().logout(folder)).rejects.toThrow("the CLI login's sign-in");
+      expect((await readdir(cli)).sort()).toEqual(names);
+    } finally {
+      vi.unstubAllEnvs();
+      await rm(root, { recursive: true });
+    }
+  });
+
   it.skipIf(!isolates)("reads an added account's usage only once it's signed in, so agy never starts a Google sign-in for it", async () => {
     const home = await mkdtemp(join(tmpdir(), "zerosub-agy-usage-"));
     const adapter = new AntigravityAdapter();

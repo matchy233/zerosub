@@ -15,7 +15,7 @@ import { ANTIGRAVITY_AUTH_ENV } from "./families";
 import { normalizeBaseUrl, prepareAntigravityHome, stillWanted, withHome, type ApiConfig } from "./homes";
 import { detectAntigravityLimit } from "./limits";
 import { readJson, readText, writeJsonAtomic } from "./json-file";
-import { dataDir, mainAntigravityDir } from "./paths";
+import { dataDir, isSameEntry, mainAntigravityDir, shownPath } from "./paths";
 import { firstUrl, run, stripAnsi } from "./process";
 import { bypassesProxy, noProxyFromEnv, NO_PROXY_KEYS, openTunnel, PROXY_KEYS, proxyFromEnv, withRequiredNoProxy, withoutDomains } from "./proxy";
 
@@ -509,6 +509,8 @@ export class AntigravityAdapter implements FamilyAdapter {
 
   async logout(home: string): Promise<void> {
     const cli = join(await geminiDir(home), "antigravity-cli");
+    // The account's folder may have come to link there since it was added.
+    if (await isSameEntry(cli, join(mainAntigravityDir(), "antigravity-cli"))) throw new Error(`${shownPath(home)} leads to the CLI login's sign-in, which ZeroSub doesn't remove.`);
     // The marker last: without it, agy would sign in with an older file still there.
     for (const name of [UNIFIED.file, OLDER.file, FILE_MARKER]) await rm(join(cli, name), { force: true });
   }
