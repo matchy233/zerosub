@@ -263,7 +263,35 @@ describe.skipIf(!posix).each(["darwin", "linux"] as const)("the CLI login in the
   };
   const ssh = { SSH_CONNECTION: "192.0.2.1 50000 192.0.2.2 22" };
 
-  it.each([["session", ssh], ["terminal", { SSH_TTY: "/dev/pts/0" }]])("uses only the token file in an SSH %s", async (_label, env) => {
+  it.skipIf(os !== "darwin").each<[string, Record<string, string | Error>, string[], string | null]>([
+    ["the entry while the Keychain is unlocked", both, [older, unified, fileMarker, desktopMarker], "unified"],
+    ["the desktop's marker while the Keychain is unlocked", both, [older, unified, fileMarker], "older"],
+    ["the one token file it may use, on a Mac signed in over SSH alone", {}, [unified, fileMarker], "unified-file"],
+    ["the one token file it may use, with the desktop's marker", {}, [unified, desktopMarker], "unified-file"],
+    ["neither of two token files it may use", {}, [older, unified, desktopMarker], null],
+    ["the token files' marker while the Keychain is locked", { "antigravity-unified": locked, antigravity: locked }, [older, unified, fileMarker], "unified-file"],
+    ["no other marker while the Keychain is locked", { "antigravity-unified": locked, antigravity: locked }, [older, unified, desktopMarker], "older-file"],
+  ])("over SSH goes by %s", async (_label, entries, names, person) => {
+    await files(...names);
+    store(models, entries);
+    await expect(cliLogin(ssh)).resolves.toMatchObject({ signedIn: true, email: person && `${person}@example.test` });
+  });
+
+  it.skipIf(os !== "darwin")("over SSH takes the sign-in prompt as signed out only with neither an entry nor a token file agy may use", async () => {
+    store(signedOut, {});
+    await expect(cliLogin(ssh)).resolves.toMatchObject({ signedIn: false });
+    for (const entry of [locked, new Error("no answer")]) {
+      store(signedOut, { antigravity: entry });
+      await expect(cliLogin(ssh)).rejects.toThrow("could not check the sign-in");
+      neverAsks();
+    }
+    // Locked or not can't be told without an entry, so the file agy uses with it locked counts too.
+    store(signedOut, {});
+    await files(unified, fileMarker);
+    await expect(cliLogin(ssh)).rejects.toThrow("could not check the sign-in");
+  });
+
+  it.skipIf(os !== "linux").each([["session", ssh], ["terminal", { SSH_TTY: "/dev/pts/0" }]])("uses only the token file in an SSH %s", async (_label, env) => {
     store(signedOut, both);
     await expect(cliLogin(env)).resolves.toMatchObject({ signedIn: false });
     expect(run).toHaveBeenCalledTimes(1);

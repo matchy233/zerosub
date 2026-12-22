@@ -31,18 +31,20 @@ function forcesTokenFile(env: NodeJS.ProcessEnv): boolean {
   return flag === "1" || flag === "true";
 }
 
+const overSsh = (env: NodeJS.ProcessEnv) => Boolean(env.SSH_CONNECTION || env.SSH_CLIENT || env.SSH_TTY);
+
 /**
  * Where agy keeps a sign-in. On Linux: its file when told to, in SSH sessions, and without a D-Bus
- * session bus; else the desktop keyring. On macOS: its file when told to and in SSH sessions; else one
- * login Keychain entry shared by every folder. On Windows, unless told to use the file, it reads the
- * file and falls back to one Credential Manager entry shared by every folder without one.
+ * session bus; else the desktop keyring. On macOS: its file when told to; else one login Keychain entry
+ * shared by every folder, though over SSH its file while that Keychain is locked. On Windows, unless
+ * told to use the file, it reads the file and falls back to one Credential Manager entry shared by
+ * every folder without one.
  */
 function tokenStore(env: NodeJS.ProcessEnv): "file" | "keyring" | "keychain" | "file-then-keyring" {
   if (forcesTokenFile(env)) return "file";
   if (process.platform === "win32") return "file-then-keyring";
-  if (env.SSH_CONNECTION || env.SSH_CLIENT || env.SSH_TTY) return "file";
   if (process.platform === "darwin") return "keychain";
-  return env.DBUS_SESSION_BUS_ADDRESS ? "keyring" : "file";
+  return env.DBUS_SESSION_BUS_ADDRESS && !overSsh(env) ? "keyring" : "file";
 }
 
 /**
@@ -88,6 +90,9 @@ async function hasTokenFile(env: NodeJS.ProcessEnv, dir: string, store = tokenSt
   });
 }
 
+/** `security`'s exit code for an entry it can't read without asking the user, as in a locked Keychain over SSH. */
+const KEYCHAIN_INTERACTION_NOT_ALLOWED = 36;
+
 /**
  * Looks up agy's Keychain entry `name`. Only with `secret` does it read what's in it, which macOS may
  * ask the user to allow; without, it finds an entry in a locked Keychain too, never asking.
@@ -97,10 +102,10 @@ function findKeychainEntry(env: NodeJS.ProcessEnv, name: string, secret = false)
 }
 
 /**
- * What agy's entry `name` in the Keychain or desktop keyring holds, null when there's none.
- * Throws when that can't be told.
+ * What agy's entry `name` in the Keychain or desktop keyring holds, null when there's none, and "locked"
+ * for a Keychain locked over SSH, where agy uses its token file. Throws when that can't be told.
  */
-async function readStoreEntry(env: NodeJS.ProcessEnv, store: "keychain" | "keyring", name: string): Promise<{ signIn: string } | null> {
+async function readStoreEntry(env: NodeJS.ProcessEnv, store: "keychain" | "keyring", name: string): Promise<{ signIn: string } | "locked" | null> {
   const keychain = store === "keychain";
   const entry = keychain ? await findKeychainEntry(env, name, true)
     : await run("secret-tool", ["lookup", "service", "gemini", "username", name], { env, timeoutMs: 3_000 });
@@ -109,6 +114,7 @@ async function readStoreEntry(env: NodeJS.ProcessEnv, store: "keychain" | "keyri
     return { signIn: encoded === undefined ? entry.stdout : Buffer.from(encoded, "base64").toString("utf8") };
   }
   if (keychain ? entry.code === KEYCHAIN_ITEM_NOT_FOUND : entry.code === 1 && !entry.stderr.trim()) return null;
+  if (keychain && overSsh(env) && entry.code === KEYCHAIN_INTERACTION_NOT_ALLOWED) return "locked";
   throw new Error("Could not read the stored Antigravity sign-in.");
 }
 
@@ -121,6 +127,8 @@ async function signInStoreIsEmpty(env: NodeJS.ProcessEnv, dir: string, isolated:
   if (store === "file-then-keyring") return false;
   const { entry } = await signInKind(env, dir, store);
   if (store === "keyring") return keyringLacks(env, entry);
+  // Finding out whether the Keychain is locked, which decides the file agy uses, could ask for its password.
+  if (overSsh(env) && await hasTokenFile(env, dir, "file").catch(() => true)) return false;
   return (await findKeychainEntry(env, entry)).code === KEYCHAIN_ITEM_NOT_FOUND;
 }
 
@@ -205,13 +213,19 @@ export async function signedInAntigravityEmail(env: NodeJS.ProcessEnv, dir: stri
   const settings = await readJson(join(dir, "antigravity-cli", "settings.json")) as { auth?: { type?: unknown }; modelProvider?: unknown } | null | undefined;
   if (settings?.modelProvider || (settings?.auth?.type && settings.auth.type !== "oauth-personal")) return null;
   const store = tokenStore(env);
+  let stores = [store];
   if (store === "keychain" || store === "keyring") {
     // The entry first: a token file, from an SSH session say, may belong to a different Google account.
     const entry = await readStoreEntry(env, store, (await signInKind(env, dir, store)).entry);
-    if (entry) return antigravityEmail(entry.signIn);
+    if (entry === "locked") stores = ["file"];
+    else if (entry) return antigravityEmail(entry.signIn);
+    // A missing entry doesn't tell whether the Keychain is locked, which decides the file agy uses.
+    else if (store === "keychain" && overSsh(env)) stores = [store, "file"];
   }
-  const signIn = await readText(join(dir, "antigravity-cli", (await signInKind(env, dir, store)).file));
-  return signIn ? antigravityEmail(signIn) : null;
+  const files = new Set(await Promise.all(stores.map(async (from) => (await signInKind(env, dir, from)).file)));
+  const signIns = await Promise.all([...files].map((file) => readText(join(dir, "antigravity-cli", file))));
+  const emails = new Set(signIns.flatMap((signIn) => (signIn ? [antigravityEmail(signIn)] : [])));
+  return emails.size === 1 ? [...emails][0]! : null;
 }
 
 /**
