@@ -117,8 +117,6 @@ describe.skipIf(!posix)("Antigravity identity checks", () => {
 
   it.each<readonly [string, Record<string, string>]>([
     ["explicitly selects file storage", { AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1" }],
-    ["runs in an SSH session", { SSH_CONNECTION: "192.0.2.1 50000 192.0.2.2 22", AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "", DBUS_SESSION_BUS_ADDRESS: "unix:path=/fixture" }],
-    ["runs on an SSH terminal", { SSH_TTY: "/dev/pts/0", AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "", DBUS_SESSION_BUS_ADDRESS: "unix:path=/fixture" }],
     // Not "could not check": that would list a CLI login that was never signed in ahead of a gateway.
     ...(process.platform === "linux" ? [["has no D-Bus session bus", { DBUS_SESSION_BUS_ADDRESS: "", SSH_CONNECTION: "", SSH_CLIENT: "", SSH_TTY: "", AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "" }]] as const : []),
   ])("uses only the token file when the CLI login %s", async (_label, storage) => {
@@ -143,7 +141,7 @@ describe.skipIf(!posix)("Antigravity identity checks", () => {
     const home = await mkdtemp(join(tmpdir(), "zerosub-agy-proxy-"));
     const adapter = new AntigravityAdapter();
     const proxy = { https_proxy: "", HTTPS_PROXY: "http://127.0.0.1:7890", no_proxy: "", NO_PROXY: "" };
-    vi.spyOn(adapter, "env").mockResolvedValue({ HOME: home, SSH_CONNECTION: "paseo", ...proxy });
+    vi.spyOn(adapter, "env").mockResolvedValue({ HOME: home, AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1", ...proxy });
     vi.mocked(antigravityBinary).mockResolvedValue("agy");
     vi.mocked(run).mockResolvedValue(failure);
     const tunnel = { destroy: vi.fn() };
@@ -188,6 +186,7 @@ describe.skipIf(!posix).each(["darwin", "linux"] as const)("the CLI login in the
 
   const signIn = (person: string) => JSON.stringify({ auth_method: "consumer", id_token_email: `${person}@example.test`, token: {} });
   const encoded = (person: string) => `go-keyring-base64:${Buffer.from(signIn(person)).toString("base64")}`;
+  const locked = new Error("User interaction is not allowed.");
   /** A store holding `entries`, by account name; an `Error` is one that can't be looked up. */
   const store = (agy: typeof models, entries: Record<string, string | Error>) =>
     vi.mocked(run).mockClear().mockImplementation(async (command, args) => {
@@ -195,7 +194,9 @@ describe.skipIf(!posix).each(["darwin", "linux"] as const)("the CLI login in the
       const answer = (stdout: string, code: number | null = 0, stderr = "") => ({ code, stdout, stderr, timedOut: false });
       const name = command === "gdbus" ? /'username': '([^']*)'/.exec(args.at(-1)!)![1]! : args[args.indexOf(os === "darwin" ? "-a" : "username") + 1]!;
       const entry = entries[name];
-      if (entry instanceof Error) return answer("", 128, entry.message);
+      // `security` finds an entry in a locked Keychain, and only fails to read it.
+      if (entry === locked && !args.includes("-w")) return answer("attributes");
+      if (entry instanceof Error) return answer("", entry === locked ? 36 : 128, entry.message);
       if (os === "darwin") {
         expect([command, args[0], args[args.indexOf("-s") + 1]]).toEqual(["/usr/bin/security", "find-generic-password", "gemini"]);
         return entry === undefined ? answer("", 44, "The specified item could not be found in the keychain.") : answer(args.includes("-w") ? `${entry}\n` : "attributes");
@@ -213,43 +214,62 @@ describe.skipIf(!posix).each(["darwin", "linux"] as const)("the CLI login in the
     vi.spyOn(adapter, "env").mockResolvedValue({ ...desktop, ...env });
     return adapter.identity(null);
   };
-  const [older, unified, marker] = ["antigravity-oauth-token", "antigravity-oauth-token-unified", "antigravity-oauth-token-unified-session"];
+  const [older, unified] = ["antigravity-oauth-token", "antigravity-oauth-token-unified"];
+  /** agy's marks of a unified sign-in: beside the token files, and in `~/.gemini`. */
+  const [fileMarker, desktopMarker] = ["antigravity-oauth-token-unified-session", join("..", "antigravity-unified-session")];
+  const both = { "antigravity-unified": encoded("unified"), antigravity: signIn("older") };
 
   // As agy 1.6.2 on macOS chooses, seen with another program standing in for `security`.
-  it.each([
-    ["both entries, without the marker", { "antigravity-unified": encoded("unified"), antigravity: signIn("older") }, [], "", "unified"],
-    ["both entries, unified sign-in turned off", { "antigravity-unified": encoded("unified"), antigravity: encoded("older") }, [marker], "0", "older"],
-    ["an SSH session's token file beside the entry", { "antigravity-unified": encoded("unified") }, [older, unified, marker], "", "unified"],
-    ["an older entry left beside a unified token file", { antigravity: signIn("older") }, [unified], "", "unified-file"],
-    ["token files alone", {}, [older, unified], "", "unified-file"],
-    ["token files alone, unified sign-in turned off", {}, [older, unified, marker], "false", "older-file"],
-    ["only the entry an agy without unified sign-in keeps", { antigravity: signIn("older") }, [], "", "older"],
+  it.each<[string, Record<string, string | Error>, string[], string, string | null]>([
+    ["both entries and no marker", both, [older, unified], "", "older"],
+    ["both entries and the desktop's marker", both, [older, unified, desktopMarker], "", "unified"],
+    ["both entries and the token files' marker alone", both, [older, unified, fileMarker], "", "older"],
+    ["both entries, unified sign-in turned off", both, [fileMarker, desktopMarker], "0", "older"],
+    ["an older entry beside both token files and the desktop's marker", { antigravity: signIn("older") }, [older, unified, desktopMarker], "", "unified-file"],
+    ["token files alone and no marker", {}, [older, unified], "", "older-file"],
+    ["token files alone and their marker", {}, [older, unified, fileMarker], "", "older-file"],
+    ["token files alone and the desktop's marker", {}, [older, unified, desktopMarker], "", "unified-file"],
+    ["token files alone, unified sign-in turned off", {}, [older, unified, fileMarker, desktopMarker], "false", "older-file"],
+    ["an entry that can't be read, though others can", { ...both, "antigravity-unified": new Error("User canceled") }, [older, unified, desktopMarker], "", null],
+    ["a locked entry", { ...both, "antigravity-unified": locked }, [older, unified, desktopMarker], "", null],
   ])("names the account agy signs in as with %s", async (_label, entries, names, flag, person) => {
     await files(...names);
     store(models, entries);
-    await expect(cliLogin({ AGY_UNIFIED_LOGIN: flag })).resolves.toMatchObject({ signedIn: true, email: `${person}@example.test` });
-  });
-
-  it("names nobody when the entry agy reads can't be read, though others can", async () => {
-    await files(older, unified);
-    store(models, { "antigravity-unified": new Error("User canceled"), antigravity: signIn("older") });
-    await expect(cliLogin()).resolves.toMatchObject({ signedIn: true, email: null });
+    await expect(cliLogin({ AGY_UNIFIED_LOGIN: flag })).resolves.toMatchObject({ signedIn: true, email: person && `${person}@example.test` });
   });
 
   it("takes the sign-in prompt as signed out only with no sign-in agy would read", async () => {
     store(signedOut, {});
     await expect(cliLogin()).resolves.toMatchObject({ signedIn: false });
     store(signedOut, { "antigravity-unified": encoded("unified") });
+    await expect(cliLogin()).resolves.toMatchObject({ signedIn: false });
+    await files(desktopMarker);
     await expect(cliLogin({ AGY_UNIFIED_LOGIN: "0" })).resolves.toMatchObject({ signedIn: false });
-    for (const entries of [{ "antigravity-unified": encoded("unified") }, { antigravity: signIn("older") }, { "antigravity-unified": new Error("locked") }] as Record<string, string | Error>[]) {
-      store(signedOut, entries);
+    for (const entry of [encoded("unified"), new Error("no answer")]) {
+      store(signedOut, { "antigravity-unified": entry });
       await expect(cliLogin()).rejects.toThrow("could not check the sign-in");
-      // With `-w` or `-g`, `security` may ask for the Keychain's password, and `secret-tool` unlocks the keyring.
-      for (const [command, args] of vi.mocked(run).mock.calls) expect([command, ...args].filter((arg) => ["-w", "-g", "secret-tool"].includes(arg))).toEqual([]);
+      neverAsks();
     }
     store(signedOut, {});
     await files(unified);
     await expect(cliLogin()).rejects.toThrow("could not check the sign-in");
+  });
+
+  /** With `-w` or `-g`, `security` may ask for the Keychain's password, as `show-keychain-info` does, and `secret-tool` unlocks the keyring. */
+  const neverAsks = () => {
+    for (const [command, args] of vi.mocked(run).mock.calls) {
+      expect([command, ...args].filter((arg) => ["-w", "-g", "show-keychain-info", "secret-tool"].includes(arg))).toEqual([]);
+    }
+  };
+  const ssh = { SSH_CONNECTION: "192.0.2.1 50000 192.0.2.2 22" };
+
+  it.each([["session", ssh], ["terminal", { SSH_TTY: "/dev/pts/0" }]])("uses only the token file in an SSH %s", async (_label, env) => {
+    store(signedOut, both);
+    await expect(cliLogin(env)).resolves.toMatchObject({ signedIn: false });
+    expect(run).toHaveBeenCalledTimes(1);
+    await files(older, unified, fileMarker);
+    store(models, both);
+    await expect(cliLogin(env)).resolves.toMatchObject({ email: "unified-file@example.test" });
   });
 });
 
