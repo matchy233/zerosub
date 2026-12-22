@@ -151,10 +151,13 @@ export async function chooseImportedAntigravityHome(input: string, accounts: rea
   const isFolder = async (path: string) => (await stat(path).catch(() => null))?.isDirectory() === true;
   const own = await isFolder(join(home, "antigravity-cli"));
   if (!own && !(await isFolder(join(home, ".gemini", "antigravity-cli")))) throw new Error(`${notAntigravity}: there's no antigravity-cli folder in it. ${example}`);
-  // The folder agy runs on, a home's `.gemini` (see `geminiDir`), may be a link to the CLI login's.
-  const runsOn = own ? entry : await stat(join(home, ".gemini"));
-  const cliEntry = await stat(cliHome).catch(() => null);
-  if (cliEntry && runsOn.dev === cliEntry.dev && runsOn.ino === cliEntry.ino) throw new Error(cliFolder);
+  // The folder agy runs on, a home's `.gemini` (see `geminiDir`), may be a link to the CLI login's, and
+  // so may the `antigravity-cli` in it, which holds the sign-in that removing the account can delete.
+  const runsOn = own ? home : join(home, ".gemini");
+  for (const [path, cliPath] of [[runsOn, cliHome], [join(runsOn, "antigravity-cli"), join(cliHome, "antigravity-cli")]] as const) {
+    const [target, cliEntry] = [await stat(path), await stat(cliPath).catch(() => null)];
+    if (cliEntry && target.dev === cliEntry.dev && target.ino === cliEntry.ino) throw new Error(cliFolder);
+  }
   return home;
 }
 

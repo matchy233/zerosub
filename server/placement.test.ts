@@ -954,5 +954,11 @@ describe("adding a folder agy uses", () => {
     await mkdir(oldHome);
     await symlink(join(home(), ".gemini"), join(oldHome, ".gemini"), "junction");
     expect(await refusal(oldHome)).toMatch(`${shownPath(oldHome)} is the CLI login's own folder`);
+    // Or a folder of its own whose `antigravity-cli`, with the sign-in, is: signing it out would sign the CLI login out.
+    for (const [folder, runsOn] of [["linked", "linked"], ["linked-home", join("linked-home", ".gemini")]] as const) {
+      await mkdir(join(root, runsOn), { recursive: true });
+      await symlink(join(home(), ".gemini", "antigravity-cli"), join(root, runsOn, "antigravity-cli"), "junction");
+      expect(await refusal(join(root, folder))).toMatch("the CLI login's own folder");
+    }
   });
 });
