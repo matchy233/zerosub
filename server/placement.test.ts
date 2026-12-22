@@ -960,5 +960,12 @@ describe("adding a folder agy uses", () => {
       await symlink(join(home(), ".gemini", "antigravity-cli"), join(root, runsOn, "antigravity-cli"), "junction");
       expect(await refusal(join(root, folder))).toMatch("the CLI login's own folder");
     }
+    // agy runs on the `.gemini` of a folder whose `antigravity-cli` is a link, wherever that link goes.
+    const both = join(root, "both-linked");
+    await agyFolder(join(root, "elsewhere"));
+    await mkdir(both);
+    await symlink(join(root, "elsewhere", "antigravity-cli"), join(both, "antigravity-cli"), "junction");
+    await symlink(join(home(), ".gemini"), join(both, ".gemini"), "junction");
+    expect(await refusal(both)).toMatch("the CLI login's own folder");
   });
 });

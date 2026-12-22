@@ -1,6 +1,7 @@
 import { access, constants, lstat, mkdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { geminiDir } from "./antigravity";
 import { idSuffix, kindName, slug, type LauncherKind } from "./launchers";
 import { dataDir, homesDir, inHomesDir, launcherDir, mainAntigravityDir, mainClaudeDir, mainCodexHome, mainConfigHome, mainCursorConfigDir, mainGrokHome, mainPiDir, piLauncherDir, shownPath } from "./paths";
 import type { Homes, StoredAccount } from "./state";
@@ -148,16 +149,17 @@ export async function chooseImportedAntigravityHome(input: string, accounts: rea
   const entry = await stat(home).catch(() => null);
   if (!entry) throw new Error(`There's no folder at ${shown}.`);
   if (!entry.isDirectory()) throw new Error(`${shown} is a file, not a folder.`);
-  const isFolder = async (path: string) => (await stat(path).catch(() => null))?.isDirectory() === true;
-  const own = await isFolder(join(home, "antigravity-cli"));
-  if (!own && !(await isFolder(join(home, ".gemini", "antigravity-cli")))) throw new Error(`${notAntigravity}: there's no antigravity-cli folder in it. ${example}`);
-  // The folder agy runs on, a home's `.gemini` (see `geminiDir`), may be a link to the CLI login's, and
-  // so may the `antigravity-cli` in it, which holds the sign-in that removing the account can delete.
-  const runsOn = own ? home : join(home, ".gemini");
-  for (const [path, cliPath] of [[runsOn, cliHome], [join(runsOn, "antigravity-cli"), join(cliHome, "antigravity-cli")]] as const) {
-    const [target, cliEntry] = [await stat(path), await stat(cliPath).catch(() => null)];
-    if (cliEntry && target.dev === cliEntry.dev && target.ino === cliEntry.ino) throw new Error(cliFolder);
+  // The folder agy runs on may be a link to the CLI login's, and so may the `antigravity-cli` in it, which
+  // holds the sign-in that removing the account can delete.
+  const runsOn = await geminiDir(home);
+  const cli = join(runsOn, "antigravity-cli");
+  const mainCli = join(cliHome, "antigravity-cli");
+  const find = (path: string) => stat(path).catch(() => null);
+  for (const [path, cliPath] of [[runsOn, cliHome], [cli, mainCli], [join(home, "antigravity-cli"), mainCli]] as const) {
+    const [target, cliEntry] = [await find(path), await find(cliPath)];
+    if (target && cliEntry && target.dev === cliEntry.dev && target.ino === cliEntry.ino) throw new Error(cliFolder);
   }
+  if (!(await find(cli))?.isDirectory()) throw new Error(`${notAntigravity}: there's no antigravity-cli folder in it. ${example}`);
   return home;
 }
 
