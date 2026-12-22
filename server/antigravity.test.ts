@@ -1,10 +1,10 @@
 import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
 import { EventEmitter, once } from "node:events";
 import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, unlink, utimes, writeFile } from "node:fs/promises";
-import { hostname, tmpdir } from "node:os";
+import { hostname, release, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { connect as tlsConnect, type TLSSocket } from "node:tls";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { shownFamilies } from "../shared/model";
 import { preferences } from "../shared/preferences";
 import { missingAdapter, type Identity } from "./adapter";
@@ -29,6 +29,8 @@ vi.mock("node:child_process", async (importOriginal) => {
   const real = await importOriginal<typeof import("node:child_process")>();
   return { ...real, execFile: vi.fn(real.execFile) };
 });
+// Not the host's: ZeroSub takes WSL's kernel for one without a desktop keyring.
+vi.mock("node:os", async (importOriginal) => ({ ...await importOriginal<typeof import("node:os")>(), release: vi.fn(() => "6.8.0-generic") }));
 // Nothing real is connected to: not Google's token service, nor a proxy the daemon's environment names.
 vi.mock("node:tls", async (importOriginal) => ({ ...await importOriginal<typeof import("node:tls")>(), connect: vi.fn() }));
 vi.mock("./proxy", async (importOriginal) => ({ ...await importOriginal<typeof import("./proxy")>(), openTunnel: vi.fn() }));
@@ -94,7 +96,7 @@ describe.skipIf(!posix)("Antigravity identity checks", () => {
     const adapter = new AntigravityAdapter();
     vi.spyOn(adapter, "env").mockResolvedValue({
       HOME: home, SSH_CONNECTION: "", SSH_CLIENT: "", SSH_TTY: "", AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "",
-      DBUS_SESSION_BUS_ADDRESS: "unix:path=/fixture",
+      WSL_DISTRO_NAME: "", WSL_INTEROP: "", DBUS_SESSION_BUS_ADDRESS: "unix:path=/fixture",
     });
     vi.mocked(antigravityBinary).mockResolvedValue("agy");
     vi.mocked(run).mockClear().mockImplementation(async (command) => command === "agy" ? failure : keyring);
@@ -166,7 +168,7 @@ describe.skipIf(!posix)("Antigravity identity checks", () => {
 // tools ZeroSub looks a desktop sign-in up with.
 describe.skipIf(!posix).each(["darwin", "linux"] as const)("the CLI login in the desktop store on %s", (os) => {
   const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
-  const desktop = { SSH_CONNECTION: "", SSH_CLIENT: "", SSH_TTY: "", AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "", AGY_UNIFIED_LOGIN: "", DBUS_SESSION_BUS_ADDRESS: "unix:path=/fixture" };
+  const desktop = { SSH_CONNECTION: "", SSH_CLIENT: "", SSH_TTY: "", AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "", AGY_UNIFIED_LOGIN: "", WSL_DISTRO_NAME: "", WSL_INTEROP: "", DBUS_SESSION_BUS_ADDRESS: "unix:path=/fixture" };
   const signedOut = { code: 1, stdout: "", stderr: "Error: Please sign in to view available models.", timedOut: false };
   const models = { code: 0, stdout: "gemini-4-neon-high\tGemini Neon (High)\n", stderr: "", timedOut: false };
   let home: string;
@@ -291,7 +293,15 @@ describe.skipIf(!posix).each(["darwin", "linux"] as const)("the CLI login in the
     await expect(cliLogin(ssh)).rejects.toThrow("could not check the sign-in");
   });
 
-  it.skipIf(os !== "linux").each([["session", ssh], ["terminal", { SSH_TTY: "/dev/pts/0" }]])("uses only the token file in an SSH %s", async (_label, env) => {
+  it.skipIf(os !== "linux").each<[string, Record<string, string>, string?]>([
+    ["an SSH session", ssh],
+    ["an SSH terminal", { SSH_TTY: "/dev/pts/0" }],
+    ["a WSL distro", { WSL_DISTRO_NAME: "Ubuntu" }],
+    ["a WSL session", { WSL_INTEROP: "/run/WSL/8_interop" }],
+    ["a WSL service, without WSL's variables", {}, "5.15.167.4-microsoft-standard-WSL2"],
+  ])("uses only the token file in %s", async (_label, env, kernel) => {
+    if (kernel) vi.mocked(release).mockReturnValue(kernel);
+    onTestFinished(() => void vi.mocked(release).mockReturnValue("6.8.0-generic"));
     store(signedOut, both);
     await expect(cliLogin(env)).resolves.toMatchObject({ signedIn: false });
     expect(run).toHaveBeenCalledTimes(1);
@@ -366,6 +376,38 @@ describe.skipIf(process.platform !== "win32")("Antigravity on Windows", () => {
       await rm(home, { recursive: true });
     }
   });
+});
+
+// On any platform, as if it were Windows.
+it("uses only the token file on Windows over SSH, not the Credential Manager", async () => {
+  const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+  const home = await mkdtemp(join(tmpdir(), "zerosub-agy-win-ssh-"));
+  const cli = join(home, ".gemini", "antigravity-cli");
+  Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+  vi.stubEnv("HOME", home);
+  vi.stubEnv("USERPROFILE", home);
+  vi.mocked(antigravityBinary).mockResolvedValue("agy");
+  vi.mocked(run).mockClear().mockResolvedValue({ code: 1, stdout: "", stderr: "Error: Please sign in to view available models.", timedOut: false });
+  googleAnswers(false);
+  const desktop = { SSH_CONNECTION: "", SSH_CLIENT: "", SSH_TTY: "", AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "", AGY_UNIFIED_LOGIN: "" };
+  const ssh = { ...desktop, SSH_CONNECTION: "192.0.2.1 50000 192.0.2.2 22" };
+  const adapter = new AntigravityAdapter();
+  const env = vi.spyOn(adapter, "env");
+  try {
+    env.mockResolvedValue(desktop);
+    await expect(adapter.identity(null)).rejects.toThrow("could not check the sign-in");
+    env.mockResolvedValue(ssh);
+    await expect(adapter.identity(null)).resolves.toMatchObject({ signedIn: false });
+    await mkdir(cli, { recursive: true });
+    for (const kind of ["", "-unified"]) await writeFile(join(cli, `antigravity-oauth-token${kind}`), `{"auth_method":"consumer","id_token_email":"file${kind}@example.test"}`);
+    await writeFile(join(cli, "antigravity-oauth-token-unified-session"), "");
+    await expect(signedInAntigravityEmail(ssh, join(home, ".gemini"))).resolves.toBe("file-unified@example.test");
+    await expect(signedInAntigravityEmail(desktop, join(home, ".gemini"))).resolves.toBe("file@example.test");
+  } finally {
+    Object.defineProperty(process, "platform", platform);
+    vi.unstubAllEnvs();
+    await rm(home, { recursive: true });
+  }
 });
 
 describe("Antigravity accounts", () => {

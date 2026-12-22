@@ -4,7 +4,7 @@ import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { chmod, link, lstat, mkdir, mkdtemp, rename, rm, utimes, writeFile } from "node:fs/promises";
 import { isIPv4, type Socket } from "node:net";
-import { homedir } from "node:os";
+import { homedir, release } from "node:os";
 import { join } from "node:path";
 import { connect as tlsConnect, type TLSSocket } from "node:tls";
 import type { ApiSummary, UsageWindow } from "../shared/model";
@@ -33,18 +33,21 @@ function forcesTokenFile(env: NodeJS.ProcessEnv): boolean {
 
 const overSsh = (env: NodeJS.ProcessEnv) => Boolean(env.SSH_CONNECTION || env.SSH_CLIENT || env.SSH_TTY);
 
+/** WSL's variables reach only what's started from its shell; its kernel names itself in any case. */
+const inWsl = (env: NodeJS.ProcessEnv) => Boolean(env.WSL_DISTRO_NAME || env.WSL_INTEROP) || /microsoft|wsl/i.test(release());
+
 /**
- * Where agy keeps a sign-in. On Linux: its file when told to, in SSH sessions, and without a D-Bus
- * session bus; else the desktop keyring. On macOS: its file when told to; else one login Keychain entry
- * shared by every folder, though over SSH its file while that Keychain is locked. On Windows, unless
- * told to use the file, it reads the file and falls back to one Credential Manager entry shared by
- * every folder without one.
+ * Where agy keeps a sign-in: in its file when told to. Else, on Linux, in the desktop keyring, but in
+ * its file over SSH, in WSL, and without a D-Bus session bus. On macOS, in one login Keychain entry
+ * shared by every folder, though over SSH in its file while that Keychain is locked. On Windows, it
+ * reads the file and falls back to one Credential Manager entry shared by every folder without one, but
+ * uses only the file over SSH.
  */
 function tokenStore(env: NodeJS.ProcessEnv): "file" | "keyring" | "keychain" | "file-then-keyring" {
   if (forcesTokenFile(env)) return "file";
-  if (process.platform === "win32") return "file-then-keyring";
+  if (process.platform === "win32") return overSsh(env) ? "file" : "file-then-keyring";
   if (process.platform === "darwin") return "keychain";
-  return env.DBUS_SESSION_BUS_ADDRESS && !overSsh(env) ? "keyring" : "file";
+  return env.DBUS_SESSION_BUS_ADDRESS && !overSsh(env) && !inWsl(env) ? "keyring" : "file";
 }
 
 /**
