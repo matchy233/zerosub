@@ -240,6 +240,21 @@ describe.skipIf(!posix).each(["darwin", "linux"] as const)("the CLI login in the
     await expect(cliLogin({ AGY_UNIFIED_LOGIN: flag })).resolves.toMatchObject({ signedIn: true, email: person && `${person}@example.test` });
   });
 
+  it("takes a marker or token file that links nowhere as absent, as agy does", async () => {
+    await files(older, unified);
+    const cli = join(home, ".gemini", "antigravity-cli");
+    for (const marker of [fileMarker, desktopMarker]) await symlink(join(home, "gone"), join(cli, marker));
+    store(models, both);
+    await expect(cliLogin()).resolves.toMatchObject({ email: "older@example.test" });
+    await expect(cliLogin({ AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1" })).resolves.toMatchObject({ email: "older-file@example.test" });
+    await writeFile(join(home, "gone"), "");
+    await expect(cliLogin()).resolves.toMatchObject({ email: "unified@example.test" });
+    await rm(join(cli, unified));
+    await symlink(join(home, "nowhere"), join(cli, unified));
+    store(signedOut, {});
+    await expect(cliLogin()).resolves.toMatchObject({ signedIn: false });
+  });
+
   it("takes the sign-in prompt as signed out only with no sign-in agy would read", async () => {
     store(signedOut, {});
     await expect(cliLogin()).resolves.toMatchObject({ signedIn: false });

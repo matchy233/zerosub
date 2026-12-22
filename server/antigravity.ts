@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
-import { chmod, link, lstat, mkdir, mkdtemp, rename, rm, utimes, writeFile } from "node:fs/promises";
+import { chmod, link, lstat, mkdir, mkdtemp, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { isIPv4, type Socket } from "node:net";
 import { homedir, release } from "node:os";
 import { join } from "node:path";
@@ -81,13 +81,13 @@ const DESKTOP_MARKER = "antigravity-unified-session";
 async function signInKind(env: NodeJS.ProcessEnv, dir: string, store = tokenStore(env)): Promise<typeof OLDER> {
   if (!["", "1", "true", "on"].includes(env.AGY_UNIFIED_LOGIN?.trim().toLowerCase() ?? "")) return OLDER;
   const marker = store === "file" ? join(dir, "antigravity-cli", FILE_MARKER) : join(mainAntigravityDir(), DESKTOP_MARKER);
-  return await lstat(marker).then(() => true, () => false) ? UNIFIED : OLDER;
+  return await stat(marker).then(() => true, () => false) ? UNIFIED : OLDER;
 }
 
 /** Whether `dir` has the token file agy uses beside `store`. Throws when that can't be told. */
 async function hasTokenFile(env: NodeJS.ProcessEnv, dir: string, store = tokenStore(env)): Promise<boolean> {
   const { file } = await signInKind(env, dir, store);
-  return lstat(join(dir, "antigravity-cli", file)).then(() => true, (error: NodeJS.ErrnoException) => {
+  return stat(join(dir, "antigravity-cli", file)).then(() => true, (error: NodeJS.ErrnoException) => {
     if (error.code === "ENOENT") return false;
     throw error;
   });
