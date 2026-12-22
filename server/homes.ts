@@ -1530,7 +1530,7 @@ async function moveConversationsToMain(cli: string, main: string): Promise<boole
   const { own, emptied } = await ownConversationFolders(cli);
   // agy keeps a conversation's database open for its whole session: moved under it, the turns it
   // writes next would go to the copy kept aside, not to main's.
-  if (own.length === 0 || (await conversationsOpen(cli))) return emptied;
+  if (own.length === 0 || (await conversationsOpen(cli, own))) return emptied;
   let moved = emptied;
   const couldNot = (name: string, error: unknown) =>
     console.warn(`[ZeroSub] could not share ${name} with ${cli}`, error instanceof Error ? error.message : error);
@@ -1597,13 +1597,14 @@ async function copyIntoMain(from: string, to: string): Promise<void> {
 }
 
 /**
- * Whether a process has a file open in one of `cli`'s conversation folders, however it was started.
- * Linux only: Windows won't move a folder with a file in it open anyway.
+ * Whether a process has a file open in one of the conversation folders `own` names in `cli`, however
+ * it was started. Not on Windows: it won't move a folder with a file in it open anyway.
  */
-async function conversationsOpen(cli: string): Promise<boolean> {
+async function conversationsOpen(cli: string, own: readonly string[]): Promise<boolean> {
+  if (process.platform === "darwin") return filesOpenIn(own.map((name) => join(cli, name)));
   if (process.platform !== "linux") return false;
   const real = await realpath(cli).catch(() => cli);
-  const folders = ANTIGRAVITY_SHARED_DIRS.map((name) => join(real, name) + sep);
+  const folders = own.map((name) => join(real, name) + sep);
   for (const pid of await readdir("/proc").catch(() => [] as string[])) {
     if (!/^\d+$/.test(pid)) continue;
     const fds = join("/proc", pid, "fd");
@@ -1613,6 +1614,15 @@ async function conversationsOpen(cli: string): Promise<boolean> {
     }
   }
   return false;
+}
+
+/** By macOS's `lsof`; a check that fails counts as open, so nothing is moved on a guess. */
+function filesOpenIn(folders: readonly string[]): Promise<boolean> {
+  return new Promise((resolve) => {
+    execFile("/usr/sbin/lsof", ["-w", "-t", ...folders.flatMap((folder) => ["+D", folder])], { timeout: 10_000 }, (error, stdout, stderr) =>
+      // lsof exits 1 when it finds nothing, and also when only some folders have a file open.
+      resolve(stdout !== "" || stderr !== "" || (error !== null && error.code !== 1)));
+  });
 }
 
 // --------------------------------------------------------------------------- Grok

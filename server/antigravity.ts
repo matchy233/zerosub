@@ -10,6 +10,7 @@ import { connect as tlsConnect, type TLSSocket } from "node:tls";
 import type { ApiSummary, UsageWindow } from "../shared/model";
 import { ProgressEmitter, spawnEnv, type EnvPatch, type FamilyAdapter, type Identity, type LaunchWrap, type LoginHandle, type ProxyState, type TurnEvent, type RedeemReply, type UsageRead } from "./adapter";
 import { antigravityBinary } from "./binaries";
+import { KEYCHAIN_ITEM_NOT_FOUND } from "./claude";
 import { ANTIGRAVITY_AUTH_ENV } from "./families";
 import { normalizeBaseUrl, prepareAntigravityHome, stillWanted, withHome, type ApiConfig } from "./homes";
 import { detectAntigravityLimit } from "./limits";
@@ -18,8 +19,8 @@ import { dataDir, mainAntigravityDir } from "./paths";
 import { firstUrl, run, stripAnsi } from "./process";
 import { bypassesProxy, noProxyFromEnv, NO_PROXY_KEYS, openTunnel, PROXY_KEYS, proxyFromEnv, withRequiredNoProxy, withoutDomains } from "./proxy";
 
-const unsupported = "Isolated Antigravity accounts are supported on Linux and Windows.";
-const isolates = () => process.platform === "linux" || process.platform === "win32";
+const unsupported = "Isolated Antigravity accounts are supported on Linux, macOS and Windows.";
+const isolates = () => process.platform === "linux" || process.platform === "darwin" || process.platform === "win32";
 const signInPrompt = /please sign in|authentication required|not signed in/i;
 const invalidGrant = /oauth2:\s*["']invalid_grant["']/i;
 /** Where agy renews a sign-in. */
@@ -32,13 +33,38 @@ function forcesTokenFile(env: NodeJS.ProcessEnv): boolean {
 
 /**
  * Where agy keeps a sign-in. On Linux: its file when told to, in SSH sessions, and without a D-Bus
- * session bus; else the desktop keyring. On Windows, unless told to use the file, it reads the file
+ * session bus; else the desktop keyring. On macOS: its file when told to and in SSH sessions; else one
+ * login Keychain entry shared by every folder (seen with 1.6.1 and 1.6.2). On Windows, unless told to use the file, it reads the file
  * and falls back to one Credential Manager entry shared by every folder without one.
  */
-function tokenStore(env: NodeJS.ProcessEnv): "file" | "keyring" | "file-then-keyring" {
+function tokenStore(env: NodeJS.ProcessEnv): "file" | "keyring" | "keychain" | "file-then-keyring" {
   if (forcesTokenFile(env)) return "file";
   if (process.platform === "win32") return "file-then-keyring";
-  return env.SSH_CONNECTION || env.SSH_CLIENT || env.SSH_TTY || !env.DBUS_SESSION_BUS_ADDRESS ? "file" : "keyring";
+  if (env.SSH_CONNECTION || env.SSH_CLIENT || env.SSH_TTY) return "file";
+  if (process.platform === "darwin") return "keychain";
+  return env.DBUS_SESSION_BUS_ADDRESS ? "keyring" : "file";
+}
+
+/** The Keychain accounts agy's sign-in goes by, the current one first. */
+const KEYCHAIN_ACCOUNTS = ["antigravity-unified", "antigravity"];
+
+/**
+ * Looks up agy's Keychain entry under `account`. Only with `secret` does it read what's in it, which
+ * macOS may ask the user to allow; without, it finds an entry in a locked Keychain too, never asking.
+ */
+function findKeychainEntry(env: NodeJS.ProcessEnv, account: string, secret = false) {
+  return run("/usr/bin/security", ["find-generic-password", "-s", "gemini", "-a", account, ...(secret ? ["-w"] : [])], { env, timeoutMs: 3_000 });
+}
+
+async function keychainEmail(env: NodeJS.ProcessEnv): Promise<string | null> {
+  for (const account of KEYCHAIN_ACCOUNTS) {
+    const entry = await findKeychainEntry(env, account, true);
+    if (entry.code === KEYCHAIN_ITEM_NOT_FOUND) continue;
+    if (entry.code !== 0) return null;
+    const encoded = /^go-keyring-base64:(.*)$/s.exec(entry.stdout.trim())?.[1];
+    return antigravityEmail(encoded === undefined ? entry.stdout : Buffer.from(encoded, "base64").toString("utf8"));
+  }
+  return null;
 }
 
 /**
@@ -84,6 +110,10 @@ async function signInStoreIsEmpty(env: NodeJS.ProcessEnv, dir: string, isolated:
   if (isolated || store === "file") return true;
   // ZeroSub doesn't read Windows' Credential Manager.
   if (store === "file-then-keyring") return false;
+  if (store === "keychain") {
+    const entries = await Promise.all(KEYCHAIN_ACCOUNTS.map((account) => findKeychainEntry(env, account)));
+    return entries.every((entry) => entry.code === KEYCHAIN_ITEM_NOT_FOUND);
+  }
   // The CLI login can fall back between the file and desktop keyring.
   // SearchItems reports locked entries as well, without unlocking the keyring or reading secrets.
   const result = await run("gdbus", [
@@ -163,8 +193,10 @@ export async function signedInAntigravityEmail(env: NodeJS.ProcessEnv, dir: stri
   if (ANTIGRAVITY_AUTH_ENV.some((key) => env[key])) return null;
   const settings = await readJson(join(dir, "antigravity-cli", "settings.json")) as { auth?: { type?: unknown }; modelProvider?: unknown } | null | undefined;
   if (settings?.modelProvider || (settings?.auth?.type && settings.auth.type !== "oauth-personal")) return null;
-  // With a desktop keyring, a token file may belong to a different Google account.
-  if (tokenStore(env) !== "keyring") {
+  // With a desktop keyring or the Keychain, a token file may belong to a different Google account.
+  const store = tokenStore(env);
+  if (store === "keychain") return keychainEmail(env);
+  if (store !== "keyring") {
     const token = await readFile(await tokenFile(dir), "utf8").catch(() => null);
     return token ? antigravityEmail(token) : null;
   }
@@ -323,7 +355,7 @@ export class AntigravityAdapter implements FamilyAdapter {
     if (!home) return {};
     if (!isolates()) throw new Error(unsupported);
     // The sign-in stays in a file in the account's folder (see `launchWrap`), never in the desktop
-    // keyring the CLI login may share with it.
+    // keyring or macOS Keychain, where it would be the CLI login's too.
     const env: Record<string, string> = { AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1", ...Object.fromEntries(ANTIGRAVITY_AUTH_ENV.map((key) => [key, ""])) };
     const gateway = await readGateway(home);
     if (!gateway?.key || !gateway.baseUrl) return env;

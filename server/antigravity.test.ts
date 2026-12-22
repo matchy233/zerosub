@@ -28,6 +28,10 @@ vi.mock("./process", async (importOriginal) => ({
 vi.mock("node:tls", async (importOriginal) => ({ ...await importOriginal<typeof import("node:tls")>(), connect: vi.fn() }));
 vi.mock("./proxy", async (importOriginal) => ({ ...await importOriginal<typeof import("./proxy")>(), openTunnel: vi.fn() }));
 
+const posix = process.platform === "linux" || process.platform === "darwin";
+/** Where ZeroSub isolates Antigravity accounts. */
+const isolates = posix || process.platform === "win32";
+
 /** Whether Google's token service completes the handshake, or the network is down. */
 function googleAnswers(answers: boolean): void {
   vi.mocked(tlsConnect).mockImplementation(() => {
@@ -37,7 +41,7 @@ function googleAnswers(answers: boolean): void {
   });
 }
 
-describe.skipIf(process.platform !== "linux")("Antigravity identity checks", () => {
+describe.skipIf(!posix)("Antigravity identity checks", () => {
   const prompt = "Error: Please sign in to view available models. Launch the CLI without arguments to sign in.";
   const failure = { code: 1, stdout: "", stderr: prompt, timedOut: false };
 
@@ -69,7 +73,7 @@ describe.skipIf(process.platform !== "linux")("Antigravity identity checks", () 
     }
   });
 
-  it.each([
+  it.skipIf(process.platform !== "linux").each([
     ["empty", { code: 0, stdout: "(@ao [], @ao [])\n", stderr: "", timedOut: false }, false],
     ["unlocked entry", { code: 0, stdout: "([objectpath '/item'], @ao [])", stderr: "", timedOut: false }, true],
     ["locked entry", { code: 0, stdout: "(@ao [], [objectpath '/item'])", stderr: "", timedOut: false }, true],
@@ -106,12 +110,12 @@ describe.skipIf(process.platform !== "linux")("Antigravity identity checks", () 
     }
   });
 
-  it.each([
+  it.each<readonly [string, Record<string, string>]>([
     ["explicitly selects file storage", { AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1" }],
     ["runs in an SSH session", { SSH_CONNECTION: "192.0.2.1 50000 192.0.2.2 22", AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "", DBUS_SESSION_BUS_ADDRESS: "unix:path=/fixture" }],
     ["runs on an SSH terminal", { SSH_TTY: "/dev/pts/0", AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "", DBUS_SESSION_BUS_ADDRESS: "unix:path=/fixture" }],
     // Not "could not check": that would list a CLI login that was never signed in ahead of a gateway.
-    ["has no D-Bus session bus", { DBUS_SESSION_BUS_ADDRESS: "", SSH_CONNECTION: "", SSH_CLIENT: "", SSH_TTY: "", AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "" }],
+    ...(process.platform === "linux" ? [["has no D-Bus session bus", { DBUS_SESSION_BUS_ADDRESS: "", SSH_CONNECTION: "", SSH_CLIENT: "", SSH_TTY: "", AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "" }]] as const : []),
   ])("uses only the token file when the CLI login %s", async (_label, storage) => {
     const home = await mkdtemp(join(tmpdir(), "zerosub-agy-file-only-"));
     vi.stubEnv("HOME", home);
@@ -152,6 +156,81 @@ describe.skipIf(process.platform !== "linux")("Antigravity identity checks", () 
     } finally {
       await rm(home, { recursive: true });
     }
+  });
+});
+
+// On every platform with POSIX paths, as if it were macOS: `run` stands in for agy and `security`.
+describe.skipIf(!posix)("the CLI login in the macOS Keychain", () => {
+  const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+  const notFound = { code: 44, stdout: "", stderr: "security: The specified item could not be found in the keychain.", timedOut: false };
+  const desktop = { SSH_CONNECTION: "", SSH_CLIENT: "", SSH_TTY: "", AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "" };
+  let home: string;
+
+  beforeEach(async () => {
+    home = await mkdtemp(join(tmpdir(), "zerosub-agy-mac-"));
+    Object.defineProperty(process, "platform", { ...platform, value: "darwin" });
+    vi.stubEnv("HOME", home);
+    vi.mocked(antigravityBinary).mockResolvedValue("agy");
+    googleAnswers(false);
+  });
+  afterEach(async () => {
+    Object.defineProperty(process, "platform", platform);
+    vi.unstubAllEnvs();
+    await rm(home, { recursive: true });
+  });
+
+  /** A Keychain holding `items`, by account name; agy itself answers `agy`. */
+  const keychain = (items: Record<string, string>, agy = { code: 1, stdout: "", stderr: "Error: Please sign in to view available models.", timedOut: false }) =>
+    vi.mocked(run).mockClear().mockImplementation(async (command, args) => {
+      if (command === "agy") return agy;
+      expect([command, args[0], args[args.indexOf("-s") + 1]]).toEqual(["/usr/bin/security", "find-generic-password", "gemini"]);
+      const item = items[args[args.indexOf("-a") + 1]!];
+      if (item === undefined) return notFound;
+      return { code: 0, stdout: args.includes("-w") ? `${item}\n` : "attributes", stderr: "", timedOut: false };
+    });
+  const signIn = (email: string) => JSON.stringify({ auth_method: "consumer", id_token_email: email, token: {}, unified: true });
+  const cliLogin = () => {
+    const adapter = new AntigravityAdapter();
+    vi.spyOn(adapter, "env").mockResolvedValue(desktop);
+    return adapter.identity(null);
+  };
+
+  it("takes the sign-in prompt as signed out only with no entry there, never reading a secret to tell", async () => {
+    keychain({});
+    await expect(cliLogin()).resolves.toMatchObject({ signedIn: false });
+    for (const account of ["antigravity-unified", "antigravity"]) {
+      keychain({ [account]: signIn("person@example.test") });
+      await expect(cliLogin()).rejects.toThrow("could not check the sign-in");
+      // With `-w` or `-g`, `security` may ask for the Keychain's password.
+      for (const [, args] of vi.mocked(run).mock.calls) expect(args.filter((arg) => arg === "-w" || arg === "-g")).toEqual([]);
+    }
+  });
+
+  it("can't tell a sign-out while the Keychain doesn't answer", async () => {
+    vi.mocked(run).mockImplementation(async (command) => command === "agy"
+      ? { code: 1, stdout: "", stderr: "Error: Please sign in to view available models.", timedOut: false }
+      : { code: null, stdout: "", stderr: "", timedOut: true });
+    await expect(cliLogin()).rejects.toThrow("could not check the sign-in");
+  });
+
+  it("names the CLI login by the entry agy reads, not by a token file from an SSH session", async () => {
+    const dir = join(home, ".gemini");
+    await mkdir(join(dir, "antigravity-cli"), { recursive: true });
+    await writeFile(join(dir, "antigravity-cli", "antigravity-oauth-token"), signIn("ssh@example.test"));
+    const models = { code: 0, stdout: "gemini-4-neon-high\tGemini Neon (High)\n", stderr: "", timedOut: false };
+    const older = signIn("older@example.test");
+    keychain({ "antigravity-unified": `go-keyring-base64:${Buffer.from(signIn("desktop@example.test")).toString("base64")}`, antigravity: older }, models);
+    await expect(cliLogin()).resolves.toMatchObject({ signedIn: true, email: "desktop@example.test", identity: "antigravity|desktop@example.test" });
+    keychain({ antigravity: older }, models);
+    await expect(cliLogin()).resolves.toMatchObject({ signedIn: true, email: "older@example.test" });
+    // Not the older entry's email when macOS keeps the current one from being read.
+    vi.mocked(run).mockImplementation(async (command, args) => command === "agy" ? models
+      : args.includes("antigravity-unified") ? { code: 128, stdout: "", stderr: "User canceled", timedOut: false }
+        : { code: 0, stdout: older, stderr: "", timedOut: false });
+    await expect(cliLogin()).resolves.toMatchObject({ signedIn: true, email: null });
+    vi.mocked(run).mockClear();
+    await expect(signedInAntigravityEmail({ ...desktop, SSH_CONNECTION: "fixture" }, dir)).resolves.toBe("ssh@example.test");
+    expect(run).not.toHaveBeenCalled();
   });
 });
 
@@ -402,7 +481,7 @@ describe("Antigravity accounts", () => {
     }
   });
 
-  it.skipIf(process.platform !== "linux")("starts an added account's agy on its own folder and leaves HOME to the tools it runs", async () => {
+  it.skipIf(!posix)("starts an added account's agy on its own folder and leaves HOME to the tools it runs", async () => {
     const adapter = new AntigravityAdapter();
     expect(await adapter.env(null)).toEqual({});
     const env = await adapter.env("/isolated");
@@ -427,7 +506,7 @@ describe("Antigravity accounts", () => {
     }
   });
 
-  it.skipIf(process.platform !== "linux" && process.platform !== "win32")("keeps the models an account's plan offers, by the ID Paseo picks them by", async () => {
+  it.skipIf(!isolates)("keeps the models an account's plan offers, by the ID Paseo picks them by", async () => {
     vi.mocked(antigravityBinary).mockResolvedValue("agy");
     const listed = (stdout: string) => vi.mocked(run).mockResolvedValue({ code: 0, stdout, stderr: "", timedOut: false });
     const home = await mkdtemp(join(tmpdir(), "zerosub-agy-models-"));
@@ -459,7 +538,7 @@ describe("Antigravity accounts", () => {
     }
   });
 
-  it.skipIf(process.platform !== "linux" && process.platform !== "win32")("keeps an agent off an account whose plan lacks its model, in its menu and when picked there", async () => {
+  it.skipIf(!isolates)("keeps an agent off an account whose plan lacks its model, in its menu and when picked there", async () => {
     const root = await mkdtemp(join(tmpdir(), "zerosub-agy-plan-"));
     vi.stubEnv("PASEO_HOME", root);
     vi.stubEnv("ZEROSUB_LAUNCHER_DIR", join(root, "launchers"));
@@ -511,7 +590,7 @@ describe("Antigravity accounts", () => {
     }
   });
 
-  it.skipIf(process.platform !== "linux")("launches a gateway account with its own credentials and proxy", async () => {
+  it.skipIf(!posix)("launches a gateway account with its own credentials and proxy", async () => {
     const home = await mkdtemp(join(tmpdir(), "zerosub-agy-gateway-"));
     const adapter = new AntigravityAdapter();
     const baseUrl = "https://gateway.example.test";
@@ -548,7 +627,7 @@ describe("Antigravity accounts", () => {
     }
   });
 
-  it.skipIf(process.platform !== "linux" && process.platform !== "win32")("lets a conversation reopen on another account, earlier ones included", async () => {
+  it.skipIf(!isolates)("lets a conversation reopen on another account, earlier ones included", async () => {
     const root = await mkdtemp(join(tmpdir(), "zerosub-agy-share-"));
     vi.stubEnv("PASEO_HOME", root);
     vi.stubEnv("HOME", root);
@@ -601,7 +680,7 @@ describe("Antigravity accounts", () => {
     }
   });
 
-  describe.skipIf(process.platform !== "linux" && process.platform !== "win32")("the CLI login's global configuration", () => {
+  describe.skipIf(!isolates)("the CLI login's global configuration", () => {
     let root: string;
     let main: string;
     let agents: string;
@@ -743,7 +822,7 @@ describe("Antigravity accounts", () => {
     });
   });
 
-  it.skipIf(process.platform !== "linux" || process.getuid?.() === 0)("shares an account's own conversations once they can be moved, never losing one meanwhile", async () => {
+  it.skipIf(!posix || process.getuid?.() === 0)("shares an account's own conversations once they can be moved, never losing one meanwhile", async () => {
     const root = await mkdtemp(join(tmpdir(), "zerosub-agy-busy-"));
     vi.stubEnv("PASEO_HOME", root);
     vi.stubEnv("HOME", root);
@@ -775,7 +854,7 @@ describe("Antigravity accounts", () => {
     }
   });
 
-  it.skipIf(process.platform !== "linux" || process.getuid?.() === 0)("keeps an account's own conversations in place when copying them fails, and shares them all later", async () => {
+  it.skipIf(!posix || process.getuid?.() === 0)("keeps an account's own conversations in place when copying them fails, and shares them all later", async () => {
     const root = await mkdtemp(join(tmpdir(), "zerosub-agy-copy-"));
     vi.stubEnv("PASEO_HOME", root);
     vi.stubEnv("HOME", root);
@@ -816,7 +895,7 @@ describe("Antigravity accounts", () => {
     }
   });
 
-  it.skipIf(process.platform !== "linux" || process.getuid?.() === 0)("puts an account's own conversations back even when what the failed copy left in main can't be removed", async () => {
+  it.skipIf(!posix || process.getuid?.() === 0)("puts an account's own conversations back even when what the failed copy left in main can't be removed", async () => {
     const root = await mkdtemp(join(tmpdir(), "zerosub-agy-stuck-"));
     vi.stubEnv("PASEO_HOME", root);
     vi.stubEnv("HOME", root);
@@ -855,7 +934,7 @@ describe("Antigravity accounts", () => {
     }
   });
 
-  it.skipIf(process.platform !== "linux")("waits to share an account's own conversations while a process has one open", async () => {
+  it.skipIf(!posix)("waits to share an account's own conversations while a process has one open", async () => {
     const root = await mkdtemp(join(tmpdir(), "zerosub-agy-running-"));
     vi.stubEnv("PASEO_HOME", root);
     vi.stubEnv("HOME", root);
@@ -910,7 +989,7 @@ describe("Antigravity accounts", () => {
     }
   });
 
-  it.skipIf(process.platform !== "linux" && process.platform !== "win32")("shares an account's own conversations when an agent leaves it, or on upkeep", async () => {
+  it.skipIf(!isolates)("shares an account's own conversations when an agent leaves it, or on upkeep", async () => {
     const root = await mkdtemp(join(tmpdir(), "zerosub-agy-leave-"));
     vi.stubEnv("PASEO_HOME", root);
     vi.stubEnv("ZEROSUB_LAUNCHER_DIR", join(root, "launchers"));
@@ -963,7 +1042,7 @@ describe("Antigravity accounts", () => {
     }
   });
 
-  it.skipIf(process.platform !== "linux" && process.platform !== "win32")("routes the next Paseo agent through the account picked in ZeroSub", async () => {
+  it.skipIf(!isolates)("routes the next Paseo agent through the account picked in ZeroSub", async () => {
     const root = await mkdtemp(join(tmpdir(), "zerosub-agy-route-"));
     vi.stubEnv("PASEO_HOME", root);
     vi.stubEnv("ZEROSUB_LAUNCHER_DIR", join(root, "launchers"));
@@ -1019,7 +1098,7 @@ describe("Antigravity accounts", () => {
     }
   });
 
-  it.skipIf(process.platform !== "linux" && process.platform !== "win32")("leaves a session to the CLI login when Paseo can't start it in an added account's folder", async () => {
+  it.skipIf(!isolates)("leaves a session to the CLI login when Paseo can't start it in an added account's folder", async () => {
     const root = await mkdtemp(join(tmpdir(), "zerosub-agy-nowrap-"));
     vi.stubEnv("PASEO_HOME", root);
     vi.stubEnv("ZEROSUB_LAUNCHER_DIR", join(root, "launchers"));
@@ -1064,7 +1143,7 @@ describe("Antigravity accounts", () => {
     }
   });
 
-  it.skipIf(process.platform !== "linux" && process.platform !== "win32")("adds a folder agy is signed in with where it is, and keeps it when removed", async () => {
+  it.skipIf(!isolates)("adds a folder agy is signed in with where it is, and keeps it when removed", async () => {
     const root = await mkdtemp(join(tmpdir(), "zerosub-agy-import-"));
     vi.stubEnv("PASEO_HOME", join(root, "paseo"));
     vi.stubEnv("ZEROSUB_LAUNCHER_DIR", join(root, "launchers"));
@@ -1170,7 +1249,7 @@ describe("Antigravity accounts", () => {
     }
   });
 
-  it.skipIf(process.platform !== "linux" && process.platform !== "win32")("is available with an agy that signs in on the terminal", async () => {
+  it.skipIf(!isolates)("is available with an agy that signs in on the terminal", async () => {
     vi.mocked(antigravityBinary).mockResolvedValue("agy");
     vi.mocked(run).mockClear().mockResolvedValue({ code: 0, stdout: "Usage: agy acp [--login]", stderr: "", timedOut: false });
     await expect(new AntigravityAdapter().available()).resolves.toEqual({ ok: true, detail: null });
@@ -1178,7 +1257,7 @@ describe("Antigravity accounts", () => {
     await expect(new AntigravityAdapter().available()).resolves.toMatchObject({ ok: false, detail: expect.stringContaining("1.5 or later") });
   });
 
-  it.skipIf(process.platform !== "linux" && process.platform !== "win32")("names an added account by the email in its folder's sign-in once agy accepts it", async () => {
+  it.skipIf(!isolates)("names an added account by the email in its folder's sign-in once agy accepts it", async () => {
     const folder = await mkdtemp(join(tmpdir(), "zerosub-agy-email-"));
     vi.mocked(antigravityBinary).mockResolvedValue("agy");
     try {
@@ -1237,7 +1316,7 @@ describe("Antigravity accounts", () => {
     }
   });
 
-  it.skipIf(process.platform !== "linux" && process.platform !== "win32")("reads an added account's usage only once it's signed in, so agy never starts a Google sign-in for it", async () => {
+  it.skipIf(!isolates)("reads an added account's usage only once it's signed in, so agy never starts a Google sign-in for it", async () => {
     const home = await mkdtemp(join(tmpdir(), "zerosub-agy-usage-"));
     const adapter = new AntigravityAdapter();
     vi.mocked(antigravityBinary).mockResolvedValue("agy");
@@ -1255,7 +1334,7 @@ describe("Antigravity accounts", () => {
     }
   });
 
-  it.skipIf(process.platform !== "linux")("passes the pasted code to the official login process", async () => {
+  it.skipIf(!posix)("passes the pasted code to the official login process", async () => {
     const home = await mkdtemp(join(tmpdir(), "zerosub-agy-login-"));
     const command = join(home, "agy");
     await writeFile(command, [
@@ -1307,7 +1386,7 @@ describe("Antigravity accounts", () => {
     }
   });
 
-  it.skipIf(process.platform !== "linux")("discovers a real CLI sign-in and pauses it when the same account is already used", async () => {
+  it.skipIf(!posix)("discovers a real CLI sign-in and pauses it when the same account is already used", async () => {
     const root = await mkdtemp(join(tmpdir(), "zerosub-agy-cli-discovery-"));
     vi.stubEnv("PASEO_HOME", root);
     vi.stubEnv("ZEROSUB_LAUNCHER_DIR", join(root, "launchers"));
@@ -1381,7 +1460,7 @@ describe("Antigravity accounts", () => {
     }
   });
 
-  it.skipIf(process.platform !== "linux")("keeps new agents off a gateway when the CLI sign-in couldn't be checked", async () => {
+  it.skipIf(!posix)("keeps new agents off a gateway when the CLI sign-in couldn't be checked", async () => {
     const root = await mkdtemp(join(tmpdir(), "zerosub-agy-unchecked-"));
     vi.stubEnv("PASEO_HOME", root);
     vi.stubEnv("ZEROSUB_LAUNCHER_DIR", join(root, "launchers"));

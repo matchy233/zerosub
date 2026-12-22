@@ -670,7 +670,7 @@ export function keychainService(home: string | null): string {
 }
 
 /** `security`'s exit code when there's no such keychain item (errSecItemNotFound). */
-const KEYCHAIN_ITEM_NOT_FOUND = 44;
+export const KEYCHAIN_ITEM_NOT_FOUND = 44;
 
 function keychainFailure(result: { code: number | null; stderr: string; timedOut: boolean }): string {
   return result.timedOut ? "timed out" : result.stderr.trim() || `exit ${result.code}`;
