@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
-import { chmod, link, lstat, mkdir, mkdtemp, readFile, rename, rm, utimes, writeFile } from "node:fs/promises";
+import { chmod, link, lstat, mkdir, mkdtemp, rename, rm, utimes, writeFile } from "node:fs/promises";
 import { isIPv4, type Socket } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -34,8 +34,8 @@ function forcesTokenFile(env: NodeJS.ProcessEnv): boolean {
 /**
  * Where agy keeps a sign-in. On Linux: its file when told to, in SSH sessions, and without a D-Bus
  * session bus; else the desktop keyring. On macOS: its file when told to and in SSH sessions; else one
- * login Keychain entry shared by every folder (seen with 1.6.1 and 1.6.2). On Windows, unless told to use the file, it reads the file
- * and falls back to one Credential Manager entry shared by every folder without one.
+ * login Keychain entry shared by every folder. On Windows, unless told to use the file, it reads the
+ * file and falls back to one Credential Manager entry shared by every folder without one.
  */
 function tokenStore(env: NodeJS.ProcessEnv): "file" | "keyring" | "keychain" | "file-then-keyring" {
   if (forcesTokenFile(env)) return "file";
@@ -43,28 +43,6 @@ function tokenStore(env: NodeJS.ProcessEnv): "file" | "keyring" | "keychain" | "
   if (env.SSH_CONNECTION || env.SSH_CLIENT || env.SSH_TTY) return "file";
   if (process.platform === "darwin") return "keychain";
   return env.DBUS_SESSION_BUS_ADDRESS ? "keyring" : "file";
-}
-
-/** The Keychain accounts agy's sign-in goes by, the current one first. */
-const KEYCHAIN_ACCOUNTS = ["antigravity-unified", "antigravity"];
-
-/**
- * Looks up agy's Keychain entry under `account`. Only with `secret` does it read what's in it, which
- * macOS may ask the user to allow; without, it finds an entry in a locked Keychain too, never asking.
- */
-function findKeychainEntry(env: NodeJS.ProcessEnv, account: string, secret = false) {
-  return run("/usr/bin/security", ["find-generic-password", "-s", "gemini", "-a", account, ...(secret ? ["-w"] : [])], { env, timeoutMs: 3_000 });
-}
-
-async function keychainEmail(env: NodeJS.ProcessEnv): Promise<string | null> {
-  for (const account of KEYCHAIN_ACCOUNTS) {
-    const entry = await findKeychainEntry(env, account, true);
-    if (entry.code === KEYCHAIN_ITEM_NOT_FOUND) continue;
-    if (entry.code !== 0) return null;
-    const encoded = /^go-keyring-base64:(.*)$/s.exec(entry.stdout.trim())?.[1];
-    return antigravityEmail(encoded === undefined ? entry.stdout : Buffer.from(encoded, "base64").toString("utf8"));
-  }
-  return null;
 }
 
 /**
@@ -82,43 +60,79 @@ async function geminiDirArgs(home: string | null): Promise<string[]> {
   return home ? [`--gemini_dir=${await geminiDir(home)}`] : [];
 }
 
-const OLDER_TOKEN = "antigravity-oauth-token";
-const UNIFIED_TOKEN = "antigravity-oauth-token-unified";
-/** Empty; while it's there agy reads only the unified file, and without it only the older one (seen with 1.6.1 and 1.6.2). */
+/** agy's two kinds of sign-in: the name each goes by in the desktop's store, and its file. */
+const OLDER = { entry: "antigravity", file: "antigravity-oauth-token" };
+const UNIFIED = { entry: "antigravity-unified", file: "antigravity-oauth-token-unified" };
+/** An empty file. */
 const UNIFIED_MARKER = "antigravity-oauth-token-unified-session";
 
-/** The file agy reads its sign-in from in `dir`, whether or not it's there. */
-async function tokenFile(dir: string): Promise<string> {
-  const cli = join(dir, "antigravity-cli");
-  const unified = await lstat(join(cli, UNIFIED_MARKER)).then(() => true, () => false);
-  return join(cli, unified ? UNIFIED_TOKEN : OLDER_TOKEN);
+/**
+ * The kinds of sign-in agy may use in `dir`, the first one it has. agy 1.6.2 on macOS uses only the
+ * older one with `AGY_UNIFIED_LOGIN` set to anything but on. Else, keeping sign-ins in files alone, it
+ * goes by the marker; with a desktop store it uses only the unified one, marker or not, and there the
+ * older one is for an agy from before unified sign-ins.
+ */
+async function signInKinds(env: NodeJS.ProcessEnv, dir: string): Promise<(typeof OLDER)[]> {
+  if (!["", "1", "true", "on"].includes(env.AGY_UNIFIED_LOGIN?.trim().toLowerCase() ?? "")) return [OLDER];
+  if (tokenStore(env) !== "file") return [UNIFIED, OLDER];
+  const marked = await lstat(join(dir, "antigravity-cli", UNIFIED_MARKER)).then(() => true, () => false);
+  return [marked ? UNIFIED : OLDER];
 }
 
-async function holdsSignIn(home: string): Promise<boolean> {
-  return lstat(await tokenFile(await geminiDir(home))).then(() => true, () => false);
+/** Whether `dir` has a token file agy may use. Throws when that can't be told. */
+async function hasTokenFile(env: NodeJS.ProcessEnv, dir: string): Promise<boolean> {
+  for (const { file } of await signInKinds(env, dir)) {
+    const found = await lstat(join(dir, "antigravity-cli", file)).then(() => true, (error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return false;
+      throw error;
+    });
+    if (found) return true;
+  }
+  return false;
+}
+
+/**
+ * Looks up agy's Keychain entry `name`. Only with `secret` does it read what's in it, which macOS may
+ * ask the user to allow; without, it finds an entry in a locked Keychain too, never asking.
+ */
+function findKeychainEntry(env: NodeJS.ProcessEnv, name: string, secret = false) {
+  return run("/usr/bin/security", ["find-generic-password", "-s", "gemini", "-a", name, ...(secret ? ["-w"] : [])], { env, timeoutMs: 3_000 });
+}
+
+/** What agy's entry `name` in the Keychain or desktop keyring holds, null when there's none. Throws when that can't be told. */
+async function readStoreEntry(env: NodeJS.ProcessEnv, store: "keychain" | "keyring", name: string): Promise<string | null> {
+  const keychain = store === "keychain";
+  const entry = keychain ? await findKeychainEntry(env, name, true)
+    : await run("secret-tool", ["lookup", "service", "gemini", "username", name], { env, timeoutMs: 3_000 });
+  if (entry.code === 0) {
+    const encoded = /^go-keyring-base64:(.*)$/s.exec(entry.stdout.trim())?.[1];
+    return encoded === undefined ? entry.stdout : Buffer.from(encoded, "base64").toString("utf8");
+  }
+  if (keychain ? entry.code === KEYCHAIN_ITEM_NOT_FOUND : entry.code === 1 && !entry.stderr.trim()) return null;
+  throw new Error("Could not read the stored Antigravity sign-in.");
 }
 
 /** A failed lookup leaves the presence of a sign-in unknown. */
 async function signInStoreIsEmpty(env: NodeJS.ProcessEnv, dir: string, isolated: boolean): Promise<boolean> {
-  try {
-    await lstat(await tokenFile(dir));
-    return false;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return false;
-  }
+  if (await hasTokenFile(env, dir).catch(() => true)) return false;
   const store = tokenStore(env);
   if (isolated || store === "file") return true;
   // ZeroSub doesn't read Windows' Credential Manager.
   if (store === "file-then-keyring") return false;
+  const names = (await signInKinds(env, dir)).map((kind) => kind.entry);
   if (store === "keychain") {
-    const entries = await Promise.all(KEYCHAIN_ACCOUNTS.map((account) => findKeychainEntry(env, account)));
+    const entries = await Promise.all(names.map((name) => findKeychainEntry(env, name)));
     return entries.every((entry) => entry.code === KEYCHAIN_ITEM_NOT_FOUND);
   }
-  // The CLI login can fall back between the file and desktop keyring.
+  return (await Promise.all(names.map((name) => keyringLacks(env, name)))).every(Boolean);
+}
+
+/** Whether the desktop keyring has no entry `name` of agy's; false when that can't be told. */
+async function keyringLacks(env: NodeJS.ProcessEnv, name: string): Promise<boolean> {
   // SearchItems reports locked entries as well, without unlocking the keyring or reading secrets.
   const result = await run("gdbus", [
     "call", "--session", "--dest", "org.freedesktop.secrets", "--object-path", "/org/freedesktop/secrets",
-    "--method", "org.freedesktop.Secret.Service.SearchItems", "{'service': 'gemini', 'username': 'antigravity'}",
+    "--method", "org.freedesktop.Secret.Service.SearchItems", `{'service': 'gemini', 'username': '${name}'}`,
   ], { env: { ...env, LC_ALL: "C" }, timeoutMs: 3_000 });
   // Without a session bus, or a keyring on it, agy in this environment can't keep a sign-in there either.
   // LC_ALL=C keeps gdbus's own messages untranslated.
@@ -188,20 +202,19 @@ export function antigravityEmail(raw: string): string | null {
   }
 }
 
-/** `dir`: the folder agy keeps the sign-in in (see `geminiDir`). */
+/** `dir`: the folder agy keeps the sign-in in (see `geminiDir`). Throws when the sign-in agy uses can't be read. */
 export async function signedInAntigravityEmail(env: NodeJS.ProcessEnv, dir: string): Promise<string | null> {
   if (ANTIGRAVITY_AUTH_ENV.some((key) => env[key])) return null;
   const settings = await readJson(join(dir, "antigravity-cli", "settings.json")) as { auth?: { type?: unknown }; modelProvider?: unknown } | null | undefined;
   if (settings?.modelProvider || (settings?.auth?.type && settings.auth.type !== "oauth-personal")) return null;
-  // With a desktop keyring or the Keychain, a token file may belong to a different Google account.
   const store = tokenStore(env);
-  if (store === "keychain") return keychainEmail(env);
-  if (store !== "keyring") {
-    const token = await readFile(await tokenFile(dir), "utf8").catch(() => null);
-    return token ? antigravityEmail(token) : null;
+  for (const { entry, file } of await signInKinds(env, dir)) {
+    // The entry first: a token file, from an SSH session say, may belong to a different Google account.
+    const signIn = (store === "keychain" || store === "keyring" ? await readStoreEntry(env, store, entry) : null)
+      ?? await readText(join(dir, "antigravity-cli", file));
+    if (signIn) return antigravityEmail(signIn);
   }
-  const secret = await run("secret-tool", ["lookup", "service", "gemini", "username", "antigravity"], { env, timeoutMs: 3_000 });
-  return secret.code === 0 ? antigravityEmail(secret.stdout) : null;
+  return null;
 }
 
 /**
@@ -462,13 +475,14 @@ export class AntigravityAdapter implements FamilyAdapter {
     if (home && (await readGateway(home))?.key) {
       return { fetchedAt: new Date().toISOString(), windows: [], cached: false, resets: null, error: "The Antigravity gateway manages usage." };
     }
+    const env = spawnEnv(await this.env(home), this.family);
     // Without a sign-in, `/usage` starts Google's (opening a browser on a desktop) and waits for it.
-    if (home && !(await holdsSignIn(home))) {
+    if (home && !(await hasTokenFile(env, await geminiDir(home)).catch(() => false))) {
       return { fetchedAt: new Date().toISOString(), windows: [], cached: false, resets: null, error: "Sign in to this Antigravity account to read its usage." };
     }
     const command = await antigravityBinary();
     const result = await run(command, [...await geminiDirArgs(home), "-p", "/usage", "--output-format", "json"], {
-      env: spawnEnv(await this.env(home), this.family), timeoutMs: 20_000,
+      env, timeoutMs: 20_000,
     });
     const windows = result.code === 0 ? parseAntigravityUsage(result.stdout) : [];
     return {
@@ -485,7 +499,7 @@ export class AntigravityAdapter implements FamilyAdapter {
   async logout(home: string): Promise<void> {
     const cli = join(await geminiDir(home), "antigravity-cli");
     // The marker last: without it, agy would sign in with an older file still there.
-    for (const name of [UNIFIED_TOKEN, OLDER_TOKEN, UNIFIED_MARKER]) await rm(join(cli, name), { force: true });
+    for (const name of [UNIFIED.file, OLDER.file, UNIFIED_MARKER]) await rm(join(cli, name), { force: true });
   }
 
   async redeemReset(): Promise<RedeemReply> {
