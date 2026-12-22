@@ -1616,10 +1616,13 @@ async function conversationsOpen(cli: string, own: readonly string[]): Promise<b
   return false;
 }
 
-/** By macOS's `lsof`; a check that fails counts as open, so nothing is moved on a guess. */
+/**
+ * By macOS's `lsof`; a check that fails counts as open, so nothing is moved on a guess. An agent
+ * changing accounts waits for two in turn, within the 15 seconds routing has (see `index.server.ts`).
+ */
 function filesOpenIn(folders: readonly string[]): Promise<boolean> {
   return new Promise((resolve) => {
-    execFile("/usr/sbin/lsof", ["-w", "-t", ...folders.flatMap((folder) => ["+D", folder])], { timeout: 10_000 }, (error, stdout, stderr) =>
+    execFile("/usr/sbin/lsof", ["-w", "-t", ...folders.flatMap((folder) => ["+D", folder])], { timeout: 3_000 }, (error, stdout, stderr) =>
       // lsof exits 1 when it finds nothing, and also when only some folders have a file open.
       resolve(stdout !== "" || stderr !== "" || (error !== null && error.code !== 1)));
   });

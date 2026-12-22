@@ -1,4 +1,4 @@
-import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
 import { EventEmitter, once } from "node:events";
 import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, unlink, utimes, writeFile } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
@@ -24,6 +24,11 @@ vi.mock("./process", async (importOriginal) => ({
   ...await importOriginal<typeof import("./process")>(),
   run: vi.fn(),
 }));
+// The real one, unless a test stands in for the program it runs.
+vi.mock("node:child_process", async (importOriginal) => {
+  const real = await importOriginal<typeof import("node:child_process")>();
+  return { ...real, execFile: vi.fn(real.execFile) };
+});
 // Nothing real is connected to: not Google's token service, nor a proxy the daemon's environment names.
 vi.mock("node:tls", async (importOriginal) => ({ ...await importOriginal<typeof import("node:tls")>(), connect: vi.fn() }));
 vi.mock("./proxy", async (importOriginal) => ({ ...await importOriginal<typeof import("./proxy")>(), openTunnel: vi.fn() }));
@@ -1000,6 +1005,44 @@ describe("Antigravity accounts", () => {
     } finally {
       vi.unstubAllEnvs();
       await rm(root, { recursive: true, force: true, maxRetries: 5 });
+    }
+  });
+
+  it.skipIf(!posix)("keeps an account's own conversations in place on macOS while lsof can't tell whether one is open", async () => {
+    const root = await mkdtemp(join(tmpdir(), "zerosub-agy-lsof-"));
+    vi.stubEnv("PASEO_HOME", root);
+    vi.stubEnv("HOME", root);
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    Object.defineProperty(process, "platform", { ...platform, value: "darwin" });
+    const home = join(homesDir(), "antigravity-000000000001");
+    const own = join(home, ".gemini", "antigravity-cli", "conversations");
+    const limits: number[] = [];
+    const lsof = (failure: object, stderr = "") => vi.mocked(execFile).mockImplementation(((command: string, _args: string[], options: { timeout: number }, done: (...result: unknown[]) => void) => {
+      expect(command).toBe("/usr/sbin/lsof");
+      limits.push(options.timeout);
+      done(Object.assign(new Error("lsof failed"), failure), "", stderr);
+    }) as never);
+    try {
+      await mkdir(own, { recursive: true });
+      await writeFile(join(own, "earlier.db"), "earlier");
+      for (const [failure, stderr] of [[{ code: null, killed: true, signal: "SIGTERM" }, ""], [{ code: "ENOENT" }, ""], [{ code: 1 }, "lsof: can't stat"]] as const) {
+        lsof(failure, stderr);
+        forgetSyncs();
+        await new AntigravityAdapter().prepareHome(home);
+        expect((await lstat(own)).isSymbolicLink()).toBe(false);
+      }
+      lsof({ code: 1 });
+      forgetSyncs();
+      await new AntigravityAdapter().prepareHome(home);
+      expect((await lstat(own)).isSymbolicLink()).toBe(true);
+      // An agent changing accounts waits for two in turn, and opens on the CLI login after 15 seconds (see index.server.ts).
+      expect(limits).toHaveLength(4);
+      for (const limit of limits) expect(2 * limit).toBeLessThanOrEqual(7_500);
+    } finally {
+      vi.mocked(execFile).mockReset();
+      Object.defineProperty(process, "platform", platform);
+      vi.unstubAllEnvs();
+      await rm(root, { recursive: true });
     }
   });
 
