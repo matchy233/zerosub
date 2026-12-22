@@ -1199,16 +1199,37 @@ describe("Antigravity accounts", () => {
     }
   });
 
-  it.skipIf(process.platform !== "linux" && process.platform !== "win32")("signs out an account's folder by removing only its token file", async () => {
-    const folder = await mkdtemp(join(tmpdir(), "zerosub-agy-logout-"));
-    const token = join(folder, "antigravity-cli", "antigravity-oauth-token");
+  // As agy 1.6.1 and 1.6.2 choose: the unified file only counts beside its marker, and then alone.
+  it.each([
+    ["the older file", { "antigravity-oauth-token": "older" }, "older@example.test"],
+    ["the unified file with its marker", { "antigravity-oauth-token-unified": "unified", "antigravity-oauth-token-unified-session": null }, "unified@example.test"],
+    ["both, with the marker", { "antigravity-oauth-token": "older", "antigravity-oauth-token-unified": "unified", "antigravity-oauth-token-unified-session": null }, "unified@example.test"],
+    ["both, without the marker", { "antigravity-oauth-token": "older", "antigravity-oauth-token-unified": "unified" }, "older@example.test"],
+    ["the unified file alone", { "antigravity-oauth-token-unified": "unified" }, null],
+    ["the older file with the marker", { "antigravity-oauth-token": "older", "antigravity-oauth-token-unified-session": null }, null],
+  ] as const)("names the account agy signs in as with %s", async (_label, files, email) => {
+    const folder = await mkdtemp(join(tmpdir(), "zerosub-agy-files-"));
     try {
-      await mkdir(dirname(token), { recursive: true });
-      await writeFile(token, "fixture");
-      await writeFile(join(folder, "antigravity-cli", "settings.json"), "{}");
+      await mkdir(join(folder, "antigravity-cli"));
+      for (const [name, person] of Object.entries(files)) {
+        await writeFile(join(folder, "antigravity-cli", name), person ? JSON.stringify({ auth_method: "consumer", id_token_email: `${person}@example.test` }) : "");
+      }
+      await expect(signedInAntigravityEmail({ AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1" }, folder)).resolves.toBe(email);
+    } finally {
+      await rm(folder, { recursive: true });
+    }
+  });
+
+  it("signs out an account's folder by removing only its sign-in files", async () => {
+    const folder = await mkdtemp(join(tmpdir(), "zerosub-agy-logout-"));
+    const cli = join(folder, "antigravity-cli");
+    try {
+      await mkdir(cli);
+      for (const name of ["antigravity-oauth-token", "antigravity-oauth-token-unified", "antigravity-oauth-token-unified-session", "settings.json"]) {
+        await writeFile(join(cli, name), "fixture");
+      }
       await new AntigravityAdapter().logout(folder);
-      await expect(stat(token)).rejects.toThrow();
-      expect((await stat(join(folder, "antigravity-cli", "settings.json"))).isFile()).toBe(true);
+      expect(await readdir(cli)).toEqual(["settings.json"]);
       // Signed out already, it stays so.
       await expect(new AntigravityAdapter().logout(folder)).resolves.toBeUndefined();
     } finally {

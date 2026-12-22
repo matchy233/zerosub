@@ -56,18 +56,26 @@ async function geminiDirArgs(home: string | null): Promise<string[]> {
   return home ? [`--gemini_dir=${await geminiDir(home)}`] : [];
 }
 
-function tokenFile(dir: string): string {
-  return join(dir, "antigravity-cli", "antigravity-oauth-token");
+const OLDER_TOKEN = "antigravity-oauth-token";
+const UNIFIED_TOKEN = "antigravity-oauth-token-unified";
+/** Empty; while it's there agy reads only the unified file, and without it only the older one (seen with 1.6.1 and 1.6.2). */
+const UNIFIED_MARKER = "antigravity-oauth-token-unified-session";
+
+/** The file agy reads its sign-in from in `dir`, whether or not it's there. */
+async function tokenFile(dir: string): Promise<string> {
+  const cli = join(dir, "antigravity-cli");
+  const unified = await lstat(join(cli, UNIFIED_MARKER)).then(() => true, () => false);
+  return join(cli, unified ? UNIFIED_TOKEN : OLDER_TOKEN);
 }
 
 async function holdsSignIn(home: string): Promise<boolean> {
-  return lstat(tokenFile(await geminiDir(home))).then(() => true, () => false);
+  return lstat(await tokenFile(await geminiDir(home))).then(() => true, () => false);
 }
 
 /** A failed lookup leaves the presence of a sign-in unknown. */
 async function signInStoreIsEmpty(env: NodeJS.ProcessEnv, dir: string, isolated: boolean): Promise<boolean> {
   try {
-    await lstat(tokenFile(dir));
+    await lstat(await tokenFile(dir));
     return false;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") return false;
@@ -157,7 +165,7 @@ export async function signedInAntigravityEmail(env: NodeJS.ProcessEnv, dir: stri
   if (settings?.modelProvider || (settings?.auth?.type && settings.auth.type !== "oauth-personal")) return null;
   // With a desktop keyring, a token file may belong to a different Google account.
   if (tokenStore(env) !== "keyring") {
-    const token = await readFile(tokenFile(dir), "utf8").catch(() => null);
+    const token = await readFile(await tokenFile(dir), "utf8").catch(() => null);
     return token ? antigravityEmail(token) : null;
   }
   const secret = await run("secret-tool", ["lookup", "service", "gemini", "username", "antigravity"], { env, timeoutMs: 3_000 });
@@ -443,7 +451,9 @@ export class AntigravityAdapter implements FamilyAdapter {
   }
 
   async logout(home: string): Promise<void> {
-    await rm(tokenFile(await geminiDir(home)), { force: true });
+    const cli = join(await geminiDir(home), "antigravity-cli");
+    // The marker last: without it, agy would sign in with an older file still there.
+    for (const name of [UNIFIED_TOKEN, OLDER_TOKEN, UNIFIED_MARKER]) await rm(join(cli, name), { force: true });
   }
 
   async redeemReset(): Promise<RedeemReply> {
