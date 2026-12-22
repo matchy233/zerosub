@@ -93,7 +93,7 @@ async function hasTokenFile(env: NodeJS.ProcessEnv, dir: string, store = tokenSt
   });
 }
 
-/** `security`'s exit code for an entry it can't read without asking the user, as in a locked Keychain over SSH. */
+/** `security`'s exit code for an entry it can't read without asking the user: one in a locked Keychain, or one it isn't allowed to read. */
 const KEYCHAIN_INTERACTION_NOT_ALLOWED = 36;
 
 /**
@@ -105,19 +105,19 @@ function findKeychainEntry(env: NodeJS.ProcessEnv, name: string, secret = false)
 }
 
 /**
- * What agy's entry `name` in the Keychain or desktop keyring holds, null when there's none, and "locked"
- * for a Keychain locked over SSH, where agy uses its token file. Throws when that can't be told.
+ * What agy's entry `name` in the Keychain or desktop keyring holds, null when there's none or, over SSH,
+ * when macOS would have to ask the user for it: agy uses a token file then. Throws when that can't be told.
  */
-async function readStoreEntry(env: NodeJS.ProcessEnv, store: "keychain" | "keyring", name: string): Promise<{ signIn: string } | "locked" | null> {
+async function readStoreEntry(env: NodeJS.ProcessEnv, store: "keychain" | "keyring", name: string): Promise<string | null> {
   const keychain = store === "keychain";
   const entry = keychain ? await findKeychainEntry(env, name, true)
     : await run("secret-tool", ["lookup", "service", "gemini", "username", name], { env, timeoutMs: 3_000 });
   if (entry.code === 0) {
     const encoded = /^go-keyring-base64:(.*)$/s.exec(entry.stdout.trim())?.[1];
-    return { signIn: encoded === undefined ? entry.stdout : Buffer.from(encoded, "base64").toString("utf8") };
+    return encoded === undefined ? entry.stdout : Buffer.from(encoded, "base64").toString("utf8");
   }
   if (keychain ? entry.code === KEYCHAIN_ITEM_NOT_FOUND : entry.code === 1 && !entry.stderr.trim()) return null;
-  if (keychain && overSsh(env) && entry.code === KEYCHAIN_INTERACTION_NOT_ALLOWED) return "locked";
+  if (keychain && overSsh(env) && entry.code === KEYCHAIN_INTERACTION_NOT_ALLOWED) return null;
   throw new Error("Could not read the stored Antigravity sign-in.");
 }
 
@@ -220,10 +220,9 @@ export async function signedInAntigravityEmail(env: NodeJS.ProcessEnv, dir: stri
   if (store === "keychain" || store === "keyring") {
     // The entry first: a token file, from an SSH session say, may belong to a different Google account.
     const entry = await readStoreEntry(env, store, (await signInKind(env, dir, store)).entry);
-    if (entry === "locked") stores = ["file"];
-    else if (entry) return antigravityEmail(entry.signIn);
-    // A missing entry doesn't tell whether the Keychain is locked, which decides the file agy uses.
-    else if (store === "keychain" && overSsh(env)) stores = [store, "file"];
+    if (entry !== null) return antigravityEmail(entry);
+    // Whether the Keychain is locked decides the file agy uses, and finding out could ask for its password.
+    if (store === "keychain" && overSsh(env)) stores = [store, "file"];
   }
   const files = new Set(await Promise.all(stores.map(async (from) => (await signInKind(env, dir, from)).file)));
   const signIns = await Promise.all([...files].map((file) => readText(join(dir, "antigravity-cli", file))));

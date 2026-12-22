@@ -265,14 +265,20 @@ describe.skipIf(!posix).each(["darwin", "linux"] as const)("the CLI login in the
   };
   const ssh = { SSH_CONNECTION: "192.0.2.1 50000 192.0.2.2 22" };
 
+  /** The Keychain is locked, or doesn't let `security` read them: the answer is the same. */
+  const unreadable = { "antigravity-unified": locked, antigravity: locked };
+
   it.skipIf(os !== "darwin").each<[string, Record<string, string | Error>, string[], string | null]>([
     ["the entry while the Keychain is unlocked", both, [older, unified, fileMarker, desktopMarker], "unified"],
     ["the desktop's marker while the Keychain is unlocked", both, [older, unified, fileMarker], "older"],
     ["the one token file it may use, on a Mac signed in over SSH alone", {}, [unified, fileMarker], "unified-file"],
     ["the one token file it may use, with the desktop's marker", {}, [unified, desktopMarker], "unified-file"],
     ["neither of two token files it may use", {}, [older, unified, desktopMarker], null],
-    ["the token files' marker while the Keychain is locked", { "antigravity-unified": locked, antigravity: locked }, [older, unified, fileMarker], "unified-file"],
-    ["no other marker while the Keychain is locked", { "antigravity-unified": locked, antigravity: locked }, [older, unified, desktopMarker], "older-file"],
+    ["the one token file it may use, with an entry it can't read", unreadable, [unified, fileMarker], "unified-file"],
+    ["the one token file it may use, with an entry it can't read and the desktop's marker", unreadable, [unified, desktopMarker], "unified-file"],
+    ["the token file both markers pick, with an entry it can't read", unreadable, [older, unified, fileMarker, desktopMarker], "unified-file"],
+    ["neither of two token files, with an entry it can't read and their marker", unreadable, [older, unified, fileMarker], null],
+    ["neither of two token files, with an entry it can't read and the desktop's marker", unreadable, [older, unified, desktopMarker], null],
   ])("over SSH goes by %s", async (_label, entries, names, person) => {
     await files(...names);
     store(models, entries);
