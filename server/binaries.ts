@@ -106,10 +106,8 @@ export async function antigravityBinary(): Promise<string> {
  * built-in one does, as `FamilyResolver` falls back to Paseo's built-in providers.
  */
 export async function museRouted(): Promise<boolean> {
-  const config = (await readJson(join(paseoHome(), "config.json")).catch(() => undefined)) as
-    | { agents?: { providers?: Record<string, unknown> } }
-    | undefined;
-  return Object.values(familiesFromConfig(config?.agents?.providers)).includes("muse");
+  const providers = readProviders(await readPaseoConfig(join(paseoHome(), "config.json")).catch(() => undefined));
+  return Object.values(familiesFromConfig(providers)).includes("muse");
 }
 
 function acpBinaryFrom(

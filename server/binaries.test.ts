@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { antigravityBinary, cursorBinary, grokBinary, providerCommand } from "./binaries";
+import { antigravityBinary, cursorBinary, grokBinary, museRouted, providerCommand } from "./binaries";
 
 const readStats = { count: 0, failNext: false };
 
@@ -55,17 +55,19 @@ describe("paseo config reads", () => {
   });
 
   it("shares one in-flight config.json read across concurrent binary lookups", async () => {
-    const [claude, agy, grok, cursor] = await Promise.all([
+    const [claude, agy, grok, cursor, muse] = await Promise.all([
       providerCommand("claude"),
       antigravityBinary(),
       grokBinary(),
       cursorBinary(),
+      museRouted(),
     ]);
 
     expect(claude).toEqual({ command: "/opt/claude", prefix: ["--flag"] });
     expect(agy).toBe("/opt/agy");
     expect(grok).toBe("/opt/grok");
     expect(cursor).toBe("/opt/cursor-agent");
+    expect(muse).toBe(true);
     expect(readStats.count).toBe(1);
   });
 
@@ -80,12 +82,14 @@ describe("paseo config reads", () => {
         agents: {
           providers: {
             antigravity: { command: ["/new/agy", "acp"] },
+            muse: { enabled: false },
           },
         },
       }),
     );
     expect(await antigravityBinary()).toBe("/new/agy");
-    expect(readStats.count).toBe(3);
+    expect(await museRouted()).toBe(false);
+    expect(readStats.count).toBe(4);
 
     expect(await providerCommand("claude")).toEqual({ command: "claude", prefix: [] });
     const otherHome = await mkdtemp(join(tmpdir(), "zerosub-binaries-other-"));
