@@ -633,6 +633,7 @@ function requestedAccount(request: PluginSessionOpenRequest | AgentCreateRequest
 export class Service {
   private readonly continuations: CodexContinuations;
   private paseo: PaseoApi | null = null;
+  private persistentPaseo: PaseoApi | null = null;
   private prefs: Preferences = DEFAULT_PREFERENCES;
   private syncingCodexSpeed = false;
   private codexSpeedRescan = false;
@@ -805,11 +806,26 @@ export class Service {
     if (routingChanged && this.paseo) void this.alignSessions(this.paseo).catch((error: unknown) => log("aligning agents failed", error));
   }
 
-  /** Remember the plugin's SDK connection for background work (cleanup, failover). */
-  attach(paseo: PaseoApi): void {
+  /**
+   * Remember the plugin's SDK connection for background work (cleanup, failover).
+   * Paseo 0.22+ disposes each handler's `context.paseo` when the handler returns and provides a
+   * long-lived `server.paseo` (`persistent: true`) for background work; handler handles never
+   * replace it.
+   */
+  attach(paseo: PaseoApi, persistent = false): void {
+    if (persistent) {
+      this.persistentPaseo = paseo;
+      this.paseo = paseo;
+      this.checkCodexSpeed();
+      return;
+    }
     if (this.paseo) return;
     this.paseo = paseo;
     this.checkCodexSpeed();
+  }
+
+  private backgroundPaseo(paseo: PaseoApi): PaseoApi {
+    return this.persistentPaseo ?? paseo;
   }
 
   async start(): Promise<void> {
@@ -2078,8 +2094,9 @@ export class Service {
   /** A turn uses the account from its first token, so a long one keeps its usage fresh too. */
   async onTurnStarted(agent: { id: string; provider: string }, context: PluginHookContext): Promise<void> {
     this.turnStartedAt.set(agent.id, this.noteTurn(agent.id));
-    this.attach(context.paseo);
-    const family = (await this.families.resolve(context.paseo))[agent.provider];
+    const paseo = this.backgroundPaseo(context.paseo);
+    this.attach(paseo);
+    const family = (await this.families.resolve(paseo))[agent.provider];
     if (!family) return;
     const state = await this.store.read();
     const accountId = state.sessions[agent.id]?.accountId ?? this.unrecordedOn(state, agent.id, agent.provider, family);
@@ -2088,8 +2105,9 @@ export class Service {
 
   async onTurnEnded(event: TurnEnded, context: PluginHookContext): Promise<void> {
     const endedAt = this.noteTurn(event.agent.id);
-    this.attach(context.paseo);
-    const family = (await this.families.resolve(context.paseo))[event.agent.provider];
+    const paseo = this.backgroundPaseo(context.paseo);
+    this.attach(paseo);
+    const family = (await this.families.resolve(paseo))[event.agent.provider];
     if (!family) return;
     const adapter = this.adapters[family];
     const agentId = event.agent.id;
@@ -2110,20 +2128,20 @@ export class Service {
     const azure = ranAccount !== undefined && isAzureAccount(ranAccount);
     const bedrock = ranAccount !== undefined && isBedrockAccount(ranAccount);
     const openAiKey = ranAccount !== undefined && !azure && ranAccount.family === "codex" && ranAccount.auth === "api";
-    if (azure && accountId) void this.countAzureTurn(context.paseo, agentId, accountId).catch((error: unknown) => log(`could not count the tokens of ${agentId}'s turn`, error));
+    if (azure && accountId) void this.countAzureTurn(paseo, agentId, accountId).catch((error: unknown) => log(`could not count the tokens of ${agentId}'s turn`, error));
     if (bedrock && accountId) {
       const startedAt = this.turnStartedAt.get(agentId) ?? endedAt - 60 * 60_000;
-      void this.countBedrockTurn(context.paseo, agentId, accountId, startedAt).catch((error: unknown) => log(`could not count the tokens of ${agentId}'s turn`, error));
+      void this.countBedrockTurn(paseo, agentId, accountId, startedAt).catch((error: unknown) => log(`could not count the tokens of ${agentId}'s turn`, error));
     }
     if (event.outcome.kind === "completed") this.sameConversationBlocked.delete(agentId);
     const probe = this.sameConversationProbe.get(agentId);
     if (event.outcome.kind !== "canceled") {
-      const turn = await this.turnWithTimeline(context.paseo, event);
+      const turn = await this.turnWithTimeline(paseo, event);
       if (probe && encryptedResumeFailure(turnFailedText(turn))) {
         this.sameConversationProbe.delete(agentId);
         this.sameConversationBlocked.add(agentId);
-        await this.revertSameConversation(context.paseo, agentId, family, probe, turn.timeline);
-        if (this.deferred.has(agentId)) await this.finishDeferred(context.paseo, agentId, family);
+        await this.revertSameConversation(paseo, agentId, family, probe, turn.timeline);
+        if (this.deferred.has(agentId)) await this.finishDeferred(paseo, agentId, family);
         return;
       }
       if (probe) this.sameConversationProbe.delete(agentId);
@@ -2136,20 +2154,20 @@ export class Service {
       if (autoRefused && ranAccount) {
         console.log(`[ZeroSub] ${agentId} can't run in Auto mode on ${ranAccount.label}: ${autoRefused}`);
         this.agentModes.set(agentId, CLAUDE_AUTO_MODE);
-        await this.noteBedrockTurn(context.paseo, agentId, ranAccount, autoModeRefusedNote(ranAccount.label));
-        if (this.deferred.has(agentId)) await this.finishDeferred(context.paseo, agentId, family);
+        await this.noteBedrockTurn(paseo, agentId, ranAccount, autoModeRefusedNote(ranAccount.label));
+        if (this.deferred.has(agentId)) await this.finishDeferred(paseo, agentId, family);
         return;
       }
       const unavailable = bedrock ? detectBedrockModelUnavailable(turn) : null;
       if (unavailable && ranAccount) {
         console.log(`[ZeroSub] ${agentId}'s model isn't available on ${ranAccount.label}: ${unavailable.message}`);
-        await this.noteBedrockTurn(context.paseo, agentId, ranAccount, bedrockModelNote(ranAccount.label, unavailable.model));
-        if (this.deferred.has(agentId)) await this.finishDeferred(context.paseo, agentId, family);
+        await this.noteBedrockTurn(paseo, agentId, ranAccount, bedrockModelNote(ranAccount.label, unavailable.model));
+        if (this.deferred.has(agentId)) await this.finishDeferred(paseo, agentId, family);
         return;
       }
       const hit = azure || openAiKey ? detectAzureLimit(turn) : bedrock ? detectBedrockLimit(turn) : adapter.detectLimit(turn);
       if (hit && family === "antigravity") {
-        const model = await this.modelOf(context.paseo, agentId);
+        const model = await this.modelOf(paseo, agentId);
         if (model && model.toLowerCase() !== "default") hit.scope = model;
       }
       const bedrockRefusal = bedrock ? detectBedrockRefusal(turn) : null;
@@ -2166,15 +2184,15 @@ export class Service {
           ? { kind: "signed_out" }
           : null;
       if (problem) {
-        await this.handleUnavailable(context.paseo, agentId, family, conversation, problem, endedAt, accountId);
+        await this.handleUnavailable(paseo, agentId, family, conversation, problem, endedAt, accountId);
         // A move asked for during the turn still happens when failover didn't move the agent
         // itself (automatic switching off, say), and goes where it was asked to.
-        if (this.deferred.has(agentId)) await this.finishDeferred(context.paseo, agentId, family);
+        if (this.deferred.has(agentId)) await this.finishDeferred(paseo, agentId, family);
         return;
       }
     }
     if (probe && event.outcome.kind === "canceled") this.sameConversationProbe.delete(agentId);
-    if (this.deferred.has(agentId)) await this.finishDeferred(context.paseo, agentId, family);
+    if (this.deferred.has(agentId)) await this.finishDeferred(paseo, agentId, family);
     // The turn just used the account: read its usage again as soon as the provider allows.
     if (accountId) void this.refreshUsage(accountId).catch(() => undefined);
   }
@@ -2438,7 +2456,7 @@ export class Service {
       if (!retry) release();
     }
     if (exhausted && this.prefs.autoSwitch && this.adapters[family].portable) {
-      void this.moveIdleAgentsOff(paseo, exhausted, family, agentId, problem.kind, problem.kind === "limit" ? problem.hit.scope : null).catch((error: unknown) =>
+      void this.moveIdleAgentsOff(this.backgroundPaseo(paseo), exhausted, family, agentId, problem.kind, problem.kind === "limit" ? problem.hit.scope : null).catch((error: unknown) =>
         log("moving idle agents failed", error),
       );
     }
@@ -2957,11 +2975,12 @@ export class Service {
     if (this.redeeming.has(account.id)) {
       return pending(`A reset is already being used on ${account.label}. Its limits show here once it's done; don't use another.`);
     }
+    const background = this.backgroundPaseo(paseo);
     const task = (async (): Promise<RedeemResult> => {
       const reply = await this.redeemOn(account, false);
       let continued = false;
       if (reply.outcome === "reset" && agentId) {
-        continued = await this.continueAfterReset(paseo, agentId, account, reply.message).catch(() => false);
+        continued = await this.continueAfterReset(background, agentId, account, reply.message).catch(() => false);
       }
       return { ...reply, continued };
     })();
@@ -4974,7 +4993,7 @@ export class Service {
         void this.ensureFamily("antigravity").catch(() => undefined);
       }
     }
-    void this.prune(paseo).catch(() => undefined);
+    void this.prune(this.backgroundPaseo(paseo)).catch(() => undefined);
     const state = await this.store.read();
     const families = await this.families.resolve(paseo);
     const agents = await this.cachedAgents(paseo);
@@ -5200,7 +5219,7 @@ export class Service {
   private nameAgent(paseo: PaseoApi, agentId: string): void {
     if (this.naming.has(agentId)) return;
     this.naming.add(agentId);
-    const agent = paseo.agents.ref(agentId) as unknown as { setMetadata?(patch: Record<string, string>): Promise<unknown> };
+    const agent = this.backgroundPaseo(paseo).agents.ref(agentId) as unknown as { setMetadata?(patch: Record<string, string>): Promise<unknown> };
     const failed = (error: unknown) => {
       this.unnamed.add(agentId);
       log(`could not write ${agentId}'s ID to its metadata; its account button stays above the message box`, error);
@@ -5353,7 +5372,7 @@ export class Service {
     }
     if (agentIds?.length === 0) return emptySummary();
     const summary = emptySummary();
-    return this.answerBy(replyBy, this.reconcile(paseo, "default", agentIds, undefined, { summary }), summary);
+    return this.answerBy(replyBy, this.reconcile(this.backgroundPaseo(paseo), "default", agentIds, undefined, { summary }), summary);
   }
 
   /**
@@ -5416,7 +5435,7 @@ export class Service {
       ).length;
     }
     const summary = emptySummary();
-    const moved = await this.answerBy(replyBy, this.reconcile(paseo, enabled ? "enabled" : "disabled", undefined, undefined, { summary }), summary);
+    const moved = await this.answerBy(replyBy, this.reconcile(this.backgroundPaseo(paseo), enabled ? "enabled" : "disabled", undefined, undefined, { summary }), summary);
     return { ...moved, stayed };
   }
 
@@ -5578,16 +5597,17 @@ export class Service {
         if (current === target.id) return emptySummary();
         if (!HAND_OFF[family]) throw new Error(stays(family, findAccount(state, current)?.label ?? null));
         const from = findAccount(state, current)?.label ?? null;
+        const background = this.backgroundPaseo(paseo);
         const handoff = this.withSwitch(agentId, async (): Promise<ReopenSummary> => {
           const continuation = await this.continueElsewhere(
-            paseo,
+            background,
             agentId,
             target,
             `you moved the work to your ${FAMILY_LABEL[family]} account "${target.label}"`,
             undefined,
             "user",
           );
-          await this.appendRow(paseo, agentId, {
+          await this.appendRow(background, agentId, {
             family,
             from,
             to: target.label,
@@ -5607,7 +5627,7 @@ export class Service {
         // Creating the other tab outlasts the RPC: it finishes in the background, and says if it can't.
         handoff.catch(async (error: unknown) => {
           log(`could not continue ${agentId} on ${target.label}`, error);
-          await this.appendRow(paseo, agentId, {
+          await this.appendRow(background, agentId, {
             family,
             from,
             to: target.label,
@@ -5637,7 +5657,7 @@ export class Service {
       } else delete draft.bindings[agentId];
     });
     const summary = emptySummary();
-    return this.answerBy(replyBy, this.reconcile(paseo, "manual", [agentId], undefined, { summary }), summary);
+    return this.answerBy(replyBy, this.reconcile(this.backgroundPaseo(paseo), "manual", [agentId], undefined, { summary }), summary);
   }
 
   async setQuotaCeiling(accountId: string, windowId: string, percent: number): Promise<void> {
@@ -5841,18 +5861,19 @@ export class Service {
         at: new Date(now).toISOString(),
       };
       const hadDeferred = this.deferred.has(agentId);
+      const background = this.backgroundPaseo(paseo);
       const move = (async (): Promise<MoveBeforeLimitReply> => {
         try {
           // Background work was dealt with above; a turn that starts now still holds the reload back.
-          const result = await this.reopenAgent(paseo, agentId, { unattended: !stopWork });
+          const result = await this.reopenAgent(background, agentId, { unattended: !stopWork });
           const after = await this.store.read();
           liveOn = this.runningOn(after, agentId, family) ?? liveOn;
           if (result.outcome === "deferred") {
             // Nothing is left waiting: the caller asks again.
             if (!hadDeferred) this.deferred.delete(agentId);
             await restore();
-            const latest = await agentInfo(paseo, agentId);
-            const left = latest && !busy(latest) ? await this.workingInBackground(paseo, latest) : null;
+            const latest = await agentInfo(background, agentId);
+            const left = latest && !busy(latest) ? await this.workingInBackground(background, latest) : null;
             return left ? waitWork(left.jobs, stopped) : waitTurn(stopped);
           }
           if (result.outcome === "reopened" && liveOn === current) {
@@ -5864,14 +5885,14 @@ export class Service {
             // Counted once it has changed accounts, wherever it landed.
             this.switchGuard.note(agentId, Date.now());
             this.notePlacement(liveOn ?? target.id, Date.now());
-            await this.appendRow(paseo, agentId, await this.landed(row, agentId));
+            await this.appendRow(background, agentId, await this.landed(row, agentId));
             if (liveOn === target.id) return reply("moved", null, null, { stopped: ended });
             const there = findAccount(after, liveOn)?.label ?? liveOn;
             return reply("refused", "landed_elsewhere", `It reopened on ${there ?? "another account"} instead: ${target.label} couldn't take it by then.`, { stopped: ended });
           }
           if (result.outcome === "failed" && result.timedOut) {
             // The reload may yet open: the binding stays, and the row says the move is still to come.
-            await this.noteOutcome(paseo, agentId, row, result);
+            await this.noteOutcome(background, agentId, row, result);
             return reply("pending", null, "The reload is taking a while. The agent's timeline and zerosub.state say where it lands.", { stopped: ended });
           }
           await restore();
@@ -6081,8 +6102,9 @@ export class Service {
     // Idle agents move now and busy ones after their turn. The home is signed out and deleted by the
     // cleanup pass only once nothing runs on it any more.
     const summary = emptySummary();
-    const moves = await this.answerBy(replyBy, this.reconcile(paseo, "removed", affected, new Map([[account.id, account.label]]), { summary }), summary);
-    void this.cleanUpHomes(paseo).catch((error: unknown) => log("cleanup failed", error));
+    const background = this.backgroundPaseo(paseo);
+    const moves = await this.answerBy(replyBy, this.reconcile(background, "removed", affected, new Map([[account.id, account.label]]), { summary }), summary);
+    void this.cleanUpHomes(background).catch((error: unknown) => log("cleanup failed", error));
     return { affected: affected.length, moves, archived: archived.length };
   }
 

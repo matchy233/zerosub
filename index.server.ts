@@ -1,4 +1,4 @@
-import type { PluginServerContext, PluginSettingsState } from "@getpaseo/plugin/server";
+import type { PluginHandlerContext, PluginServerContext, PluginSettingsState } from "@getpaseo/plugin/server";
 import { AntigravityAdapter } from "./server/antigravity";
 import { ClaudeAdapter } from "./server/claude";
 import { CodexAdapter } from "./server/codex";
@@ -45,8 +45,15 @@ import {
   detectBedrockRegion,
 } from "./shared/rpc";
 
+function hasServerPaseo(server: PluginServerContext): server is PluginServerContext & { paseo: PluginHandlerContext["paseo"] } {
+  if (!("paseo" in server)) return false;
+  const candidate = server.paseo;
+  return typeof candidate === "object" && candidate !== null && "agents" in candidate && "providers" in candidate;
+}
+
 export default function contribute(server: PluginServerContext) {
   const service = new Service({ claude: new ClaudeAdapter(), codex: new CodexAdapter(), pi: new PiAdapter(), grok: new GrokAdapter(), cursor: new CursorAdapter(), antigravity: new AntigravityAdapter(), muse: new MuseAdapter() });
+  if (hasServerPaseo(server)) service.attach(server.paseo, true);
 
   const settings = server.registerSettings(preferences);
   const applySettings = (state: PluginSettingsState<typeof preferences.schema>) => {

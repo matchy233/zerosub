@@ -234,3 +234,77 @@ describe("the address Anthropic sees an account's requests come from", () => {
     }
   });
 });
+
+describe("long-lived server.paseo", () => {
+  it("uses server.paseo for upkeep, background prune, and turn hooks after caller-scoped context.paseo expires", async () => {
+    const resetsAt = inHours(3);
+    const serverCalls = { list: 0, refetch: 0, append: 0 };
+    const serverPaseo = {
+      config: { get: async () => ({ config: { providers: {} } }) },
+      providers: { snapshot: async () => ({ entries: [] }) },
+      agents: {
+        list: async () => {
+          serverCalls.list += 1;
+          return { entries: [], pageInfo: { hasMore: false, nextCursor: null } };
+        },
+        ref: () => ({
+          refresh: async () => null,
+          send: async () => undefined,
+          timeline: {
+            append: async () => {
+              serverCalls.append += 1;
+            },
+            refetch: async () => {
+              serverCalls.refetch += 1;
+              return { entries: [] };
+            },
+          },
+        }),
+      },
+    };
+    let disposed = false;
+    const assertOpen = () => {
+      if (disposed) throw new Error("Caller-scoped context.paseo cannot be used after its handler returned");
+    };
+    const scopedPaseo = {
+      config: { get: async () => { assertOpen(); return { config: { providers: {} } }; } },
+      providers: { snapshot: async () => { assertOpen(); return { entries: [] }; } },
+      agents: {
+        list: async () => { assertOpen(); return { entries: [], pageInfo: { hasMore: false, nextCursor: null } }; },
+        ref: () => ({
+          refresh: async () => { assertOpen(); return null; },
+          send: async () => { assertOpen(); },
+          timeline: {
+            append: async () => { assertOpen(); },
+            refetch: async () => { assertOpen(); return { entries: [] }; },
+          },
+        }),
+      },
+    };
+    const { service, store } = await setUp(
+      {
+        accounts: [account(MAIN, "main", "main")] as never,
+        defaults: { claude: MAIN, codex: null, pi: null },
+        sessions: { [AGENT]: { accountId: MAIN, family: "claude", openedAt: "2026-09-23T00:00:00.000Z" } },
+      },
+      { hit: () => ({ kind: "window", resetsAt, message: "limit" }) },
+    );
+    try {
+      service.attach(serverPaseo as never, true);
+      await service.view(scopedPaseo as never);
+      disposed = true;
+      await (service as unknown as { tick(): Promise<void> }).tick();
+      await service.onTurnStarted({ id: AGENT, provider: "claude" }, { paseo: scopedPaseo } as never);
+      await service.onTurnEnded(
+        { agent: { id: AGENT, provider: "claude" }, turnId: "t", outcome: { kind: "failed", error: { message: "limit" } }, timeline: [] } as never,
+        { paseo: scopedPaseo } as never,
+      );
+      expect(serverCalls.list).toBeGreaterThan(0);
+      expect(serverCalls.refetch).toBeGreaterThan(0);
+      expect(serverCalls.append).toBeGreaterThan(0);
+      expect((await store.read()).accounts.find((entry) => entry.id === MAIN)?.limitedUntil).toBe(resetsAt);
+    } finally {
+      await service.stop();
+    }
+  });
+});
