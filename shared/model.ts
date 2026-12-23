@@ -44,7 +44,7 @@ export function shownFamilies(accounts: readonly { family: Family }[], antigravi
 
 /**
  * For a provider whose conversations can't change accounts in place: one with history carries on in a
- * new agent on the account picked for it (Codex and Antigravity). False for Grok, Cursor and Muse, which stay on their
+ * new agent on the account picked for it (Codex). False for Grok, Cursor and Muse, which stay on their
  * account until moving them is known to work; only new agents follow a pick or the default.
  */
 export const HAND_OFF: Record<Family, boolean> = { claude: true, codex: true, pi: true, grok: false, cursor: false, antigravity: true, muse: false };

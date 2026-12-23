@@ -1,4 +1,4 @@
-import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
 import { EventEmitter, once } from "node:events";
 import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, unlink, utimes, writeFile } from "node:fs/promises";
 import { hostname, release, tmpdir } from "node:os";
@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 
 import { shownFamilies } from "../shared/model";
 import { preferences } from "../shared/preferences";
 import { missingAdapter, type Identity } from "./adapter";
-import { AntigravityAdapter, AntigravityLogin, antigravityConversationId, antigravityEmail, copyAntigravityConversation, parseAntigravityUsage, signedInAntigravityEmail } from "./antigravity";
+import { AntigravityAdapter, AntigravityLogin, antigravityEmail, parseAntigravityUsage, signedInAntigravityEmail } from "./antigravity";
 import { antigravityBinary } from "./binaries";
 import { acpCommand, familiesFromConfig } from "./families";
 import { forgetSyncs, removeHome } from "./homes";
@@ -432,59 +432,6 @@ it("uses only the token file on Windows over SSH, not the Credential Manager", a
 });
 
 describe("Antigravity accounts", () => {
-  it("reads the native conversation ID from Paseo's versioned persistence token", () => {
-    const id = "7747ca9c-b8f8-4d73-8a25-3276c9cc53a3";
-    expect(antigravityConversationId(`plugin:${JSON.stringify({ version: 1, data: { conversationId: id } })}`)).toBe(id);
-    expect(antigravityConversationId(`plugin:${JSON.stringify({ version: 1, data: { sessionId: id } })}`)).toBe(id);
-    expect(antigravityConversationId("plugin:invalid")).toBeNull();
-    expect(antigravityConversationId('plugin:{"version":2,"data":{"conversationId":"unknown"}}')).toBeNull();
-  });
-  it.skipIf(process.platform !== "linux" || spawnSync("sqlite3", ["-version"]).status !== 0)(
-    "snapshots one conversation and refuses a newer or open destination",
-    async () => {
-      const { run: realRun } = await vi.importActual<typeof import("./process")>("./process");
-      vi.mocked(run).mockImplementation(realRun);
-      const root = await mkdtemp(join(tmpdir(), "zerosub-agy-snapshot-"));
-      try {
-        const id = "7747ca9c-b8f8-4d73-8a25-3276c9cc53a3";
-        const from = join(root, "from");
-        const to = join(root, "to");
-        const directory = (home: string) => join(home, ".gemini", "antigravity-cli", "conversations");
-        const db = (home: string) => join(directory(home), `${id}.db`);
-        await mkdir(directory(from), { recursive: true });
-        execFileSync("sqlite3", [db(from), "CREATE TABLE history (message); INSERT INTO history VALUES ('first');"]);
-        expect(await copyAntigravityConversation(id, from, to)).toBe(true);
-        expect(execFileSync("sqlite3", [db(to), "SELECT message FROM history;"], { encoding: "utf8" })).toBe("first\n");
-        // An untouched installed snapshot must not look newer than its own source.
-        expect(await copyAntigravityConversation(id, from, to)).toBe(true);
-        execFileSync("sqlite3", [db(from), "PRAGMA journal_mode=WAL;"]);
-        const writer = spawn("sqlite3", ["-batch", db(from)]);
-        const exited = once(writer, "exit");
-        try {
-          const written = once(writer.stdout, "data");
-          writer.stdin.write("INSERT INTO history VALUES ('from WAL'); SELECT 'written';\n");
-          expect(String((await written)[0])).toContain("written");
-          const stale = new Date(Date.now() - 10000);
-          await utimes(db(from), stale, stale);
-          expect(await copyAntigravityConversation(id, from, to)).toBe(true);
-          expect(execFileSync("sqlite3", [db(to), "SELECT message FROM history;"], { encoding: "utf8" })).toBe("first\nfrom WAL\n");
-        } finally {
-          writer.stdin.end();
-          await exited;
-        }
-        const newer = new Date(Date.now() + 1000);
-        await utimes(db(to), newer, newer);
-        expect(await copyAntigravityConversation(id, from, to)).toBe(false);
-        const older = new Date(Date.now() - 1000);
-        await utimes(db(to), older, older);
-        await writeFile(db(to) + "-wal", "");
-        expect(await copyAntigravityConversation(id, from, to)).toBe(false);
-      } finally {
-        await rm(root, { recursive: true, force: true });
-      }
-    },
-  );
-
   it("recognizes the CLI's individual quota reply and reads its reset countdown", () => {
     const hit = detectAntigravityLimit({
       outcome: { kind: "completed" },
