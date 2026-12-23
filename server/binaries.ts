@@ -12,26 +12,51 @@ export interface Command {
 }
 
 const CACHE_MS = 60_000;
-let cache: { at: number; value: Record<string, Command> } | null = null;
+let cache: { at: number; path: string; value: Record<string, Command> } | null = null;
+const inFlightConfigs = new Map<string, Promise<unknown>>();
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isCommandArray(value: unknown): value is [string, ...string[]] {
+  return Array.isArray(value) && value.length > 0 && value.every((part) => typeof part === "string");
+}
+
+function readProviders(config: unknown): Record<string, unknown> | undefined {
+  if (!isRecord(config) || !isRecord(config.agents) || !isRecord(config.agents.providers)) return undefined;
+  return config.agents.providers;
+}
+
+// Share one open across concurrent startup checks without pinning stale config after it settles.
+function readPaseoConfig(path: string): Promise<unknown> {
+  const existing = inFlightConfigs.get(path);
+  if (existing) return existing;
+  const pending = readJson(path).finally(() => {
+    if (inFlightConfigs.get(path) === pending) inFlightConfigs.delete(path);
+  });
+  inFlightConfigs.set(path, pending);
+  return pending;
+}
 
 /** The CLI Paseo launches for a provider: `agents.providers.<id>.command` when set, else the name on PATH. */
 export async function providerCommand(provider: Family): Promise<Command> {
-  if (!cache || Date.now() - cache.at > CACHE_MS) {
+  const path = join(paseoHome(), "config.json");
+  if (!cache || cache.path !== path || Date.now() - cache.at > CACHE_MS) {
     const value: Record<string, Command> = {};
     try {
-      const config = (await readJson(join(paseoHome(), "config.json"))) as
-        | { agents?: { providers?: Record<string, { command?: unknown }> } }
-        | undefined;
+      const providers = readProviders(await readPaseoConfig(path));
       for (const id of FAMILIES) {
-        const command = config?.agents?.providers?.[id]?.command;
-        if (Array.isArray(command) && typeof command[0] === "string" && command.every((part) => typeof part === "string")) {
-          value[id] = { command: command[0], prefix: command.slice(1) as string[] };
+        const entry = providers?.[id];
+        const command = isRecord(entry) ? entry.command : undefined;
+        if (isCommandArray(command)) {
+          value[id] = { command: command[0], prefix: command.slice(1) };
         }
       }
     } catch {
       // Unreadable config: fall back to PATH lookups.
     }
-    cache = { at: Date.now(), value };
+    cache = { at: Date.now(), path, value };
   }
   // Paseo's Pi provider also takes its binary from PI_COMMAND (or the older PI_ACP_PI_COMMAND).
   const fallback = provider === "pi" ? process.env.PI_COMMAND?.trim() || process.env.PI_ACP_PI_COMMAND?.trim() || "pi" : provider === "antigravity" ? "agy" : provider;
@@ -58,13 +83,12 @@ export function cursorBinary(): Promise<string | null> {
  */
 export async function antigravityBinary(): Promise<string> {
   try {
-    const config = (await readJson(join(paseoHome(), "config.json"))) as { agents?: { providers?: Record<string, unknown> } } | undefined;
-    const providers = config?.agents?.providers;
+    const providers = readProviders(await readPaseoConfig(join(paseoHome(), "config.json")));
     const routed = familiesFromConfig(providers);
     if (routed.antigravity === "antigravity") {
       const entry = providers?.antigravity;
-      const command = entry && typeof entry === "object" && !Array.isArray(entry) ? (entry as { command?: unknown }).command : undefined;
-      if (Array.isArray(command) && typeof command[0] === "string" && command[0] && command.every((part) => typeof part === "string")) {
+      const command = isRecord(entry) ? entry.command : undefined;
+      if (isCommandArray(command) && command[0]) {
         return command[0];
       }
     }
@@ -99,7 +123,7 @@ function acpBinaryFrom(
     .sort((a, b) => (a === family ? -1 : b === family ? 1 : 0));
   for (const id of ids) {
     const entry = providers?.[id];
-    const binary = acpCommand(family, entry && typeof entry === "object" && !Array.isArray(entry) ? (entry as Record<string, unknown>) : undefined);
+    const binary = acpCommand(family, isRecord(entry) ? entry : undefined);
     if (binary) return binary;
   }
   return null;
@@ -108,8 +132,7 @@ function acpBinaryFrom(
 /** The binary of a custom ACP provider of `family`, preferring the one whose id is the family's. */
 async function acpBinary(family: Family): Promise<string | null> {
   try {
-    const config = (await readJson(join(paseoHome(), "config.json"))) as { agents?: { providers?: Record<string, unknown> } } | undefined;
-    const providers = config?.agents?.providers;
+    const providers = readProviders(await readPaseoConfig(join(paseoHome(), "config.json")));
     return acpBinaryFrom(providers, familiesFromConfig(providers), family);
   } catch {
     // Unreadable config: no provider to go by.
