@@ -1,5 +1,6 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { lstat, readdir, readFile, stat } from "node:fs/promises";
+import { hostname } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type {
@@ -107,8 +108,8 @@ import { chooseHomesDir, chooseImportedAntigravityHome, chooseImportedHome, choo
 import { maskProxy, normalizeProxy } from "./proxy";
 import { Reopener, hostCanReload } from "./reopen";
 import { SwitchGuard } from "./switch-guard";
-import { loadReadings, mergeUsage, pastReset, saveReadings, showLimit } from "./usage";
-import { canStandIn, chooseAccount, fiveHourWindow, headroomScore, isLastResort, isLimited, isPaidStandIn, isLimitedFor, isUsable, keepsPastLimit, mostAvailable, paceScore, paceView, PENDING_MS, quotaCeilingHit, scopeCoversModel, weeklyRoomScore, weeklyWindow, withBankedReset, type Pacing, type RouteDecision, type RouteInput } from "./routing";
+import { backoffMs, loadReadings, mergeUsage, pastReset, saveReadings, showLimit } from "./usage";
+import { canStandIn, chooseAccount, fiveHourWindow, headroomScore, isLastResort, isLimited, isPaidStandIn, isLimitedFor, isUsable, keepsPastLimit, mostAvailable, offersModel, paceScore, paceView, PENDING_MS, quotaCeilingHit, scopeCoversModel, weeklyRoomScore, weeklyWindow, withBankedReset, type Pacing, type RouteDecision, type RouteInput } from "./routing";
 import {
   ALL_SOURCES,
   MAIN_ACCOUNT_ID,
@@ -686,6 +687,8 @@ export class Service {
   private readonly activeAt = new Map<string, number>();
   /** The provider asked us not to read this account's usage again before then. */
   private readonly usageRetryAt = new Map<string, number>();
+  /** How many 429s in a row each account's usage read has met; each doubles the wait (see `backoffMs`). */
+  private readonly usageStrikes = new Map<string, number>();
   /** When a usage read last asked each account's CLI to renew its sign-in. */
   private readonly renewAttemptAt = new Map<string, number>();
   /** Accounts whose last usage read was live, rather than an error or the CLI's cached copy. */
@@ -865,10 +868,10 @@ export class Service {
       if (login.finishedAt && now - login.finishedAt > LOGIN_TTL_MS) this.logins.delete(id);
       else if (!login.finishedAt && now - Date.parse(login.view.startedAt) > LOGIN_TTL_MS) void this.cancelLogin(id);
     }
-    // Keep added Claude and Pi homes in step with main (shared entries, generated settings; a Pi home's
-    // sign-ins too) even when they're only used from a terminal, which ZeroSub never sees start.
+    // Keep added Claude, Pi and Antigravity homes in step with main (shared entries, generated settings;
+    // a Pi home's sign-ins too) even when they're only used from a terminal, which ZeroSub never sees start.
     for (const account of (await this.store.read()).accounts) {
-      if ((account.family === "claude" || account.family === "pi") && account.kind === "managed" && account.home && !this.moving.has(account.id)) {
+      if ((account.family === "claude" || account.family === "pi" || account.family === "antigravity") && account.kind === "managed" && account.home && !this.moving.has(account.id)) {
         await this.adapters[account.family]
           .prepareHome(account.home, this.stillHas(account))
           .catch((error: unknown) => log(`could not refresh the home of ${account.label}`, error));
@@ -1089,6 +1092,7 @@ export class Service {
     this.setUsage(accountId, null);
     this.usageLive.delete(accountId);
     this.usageRetryAt.delete(accountId);
+    this.usageStrikes.delete(accountId);
     this.usageAttemptAt.delete(accountId);
     this.lastRedeemAt.delete(accountId);
     void this.refreshUsage(accountId, true).catch(() => undefined);
@@ -1830,6 +1834,12 @@ export class Service {
       }
     };
 
+    // An Antigravity conversation reopens from main's: the account it leaves gives main what it still
+    // holds of its own, now that its agy has closed (see `prepareAntigravityHome`).
+    const leaving = family === "antigravity" ? findAccount(state, state.sessions[request.agentId]?.accountId) : undefined;
+    if (leaving && leaving.id !== first.account.id && leaving.kind === "managed" && leaving.home && !this.moving.has(leaving.id)) {
+      await adapter.prepareHome(leaving.home, this.stillHas(leaving)).catch((error: unknown) => log(`could not refresh the home of ${leaving.label}`, error));
+    }
     await prepare(first.account);
     const seenBinding = state.bindings[request.agentId]?.accountId;
     const bindingChanged = (bind: Binding | null) => bind !== null && seenBinding !== bind.accountId;
@@ -4686,8 +4696,8 @@ export class Service {
       const account = findAccount(await this.store.read(), accountId);
       // An API account (an added Pi account) has no subscription windows to read.
       if (!account || account.auth === "api") return;
-      const spacing = this.adapters[account.family].usageSpacingMs;
-      if (since < (force ? spacing : Math.max(spacing, 60_000))) return;
+      const { usageSpacingMs: spacing, usageBackgroundMs: background = 60_000 } = this.adapters[account.family];
+      if (since < (force ? spacing : Math.max(spacing, background))) return;
       this.usageAttemptAt.set(accountId, Date.now());
       const renew = renewLogin || this.renewsInBackground(account, Date.now());
       if (renew) this.renewAttemptAt.set(accountId, Date.now());
@@ -4696,8 +4706,14 @@ export class Service {
         .catch(
           (error: unknown): UsageRead => ({ fetchedAt: new Date().toISOString(), windows: [], error: describe(error), cached: false, resets: null }),
         );
-      if (retryAt) this.usageRetryAt.set(accountId, retryAt);
-      else this.usageRetryAt.delete(accountId);
+      if (retryAt) {
+        const strikes = (this.usageStrikes.get(accountId) ?? 0) + 1;
+        this.usageStrikes.set(accountId, strikes);
+        this.usageRetryAt.set(accountId, Math.max(retryAt, Date.now() + backoffMs(strikes)));
+      } else {
+        this.usageStrikes.delete(accountId);
+        this.usageRetryAt.delete(accountId);
+      }
       const usage: Usage = { ...read, credits: read.credits ?? null };
       this.setUsage(accountId, mergeUsage(this.usage.get(accountId), usage));
       if (account.codexFastUntil) this.checkCodexSpeed(true);
@@ -4860,6 +4876,7 @@ export class Service {
         pendingAccountId: pending,
         waiting: !pending ? null : this.movesWhen(state, agent, family, pending, accountId, canReopen, now),
         movable: this.adapters[family].portable || !agent.hasHistory,
+        withoutModel: accountsOf(state, family).filter((account) => !offersModel(account, agent.model ?? this.agentModels.get(agent.id))).map((account) => account.id),
         allowLimited: binding?.allowLimited === true && binding.accountId === accountId,
         // Named, or being named as its session opened: the list read here may be from before that.
         inComposer: agent.named === true || (agent.named === false && this.naming.has(agent.id) && !this.unnamed.has(agent.id)),
@@ -5397,6 +5414,10 @@ export class Service {
       );
     }
     if (accountId && target.disabled) throw new Error(`${target.label} is disabled. Enable it in Accounts first.`);
+    // Routing passes over an account whose plan lacks the agent's model: the agent couldn't reopen there.
+    if (!offersModel(target, await this.modelOf(paseo, agentId))) {
+      throw new Error(`${target.label}'s plan doesn't offer this agent's model. Pick another account, or another model first.`);
+    }
     // A thread that can't move in place is handed off to a new agent instead, which a pin past the
     // limit couldn't follow: refused rather than ignored.
     if (allowLimited && !adapter.portable) throw new Error(`${FAMILY_LABEL[family]} agents can't be kept on an account past its limit.`);
@@ -6498,10 +6519,14 @@ export class Service {
       throw new Error(`ZeroSub couldn't tell whether ${shown} is signed in: ${describe(error)}`);
     });
     if (!identity.signedIn) {
-      const dir = shownPath(await geminiDir(home));
-      const command =
-        process.platform === "win32" ? `$env:AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "1"; agy --gemini_dir=${dir}` : `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy --gemini_dir=${dir}`;
-      throw new Error(`agy isn't signed in with ${shown}. Sign in there first (${command}), or add the account with a Google sign-in instead.`);
+      // The app may run on another machine than the daemon, whose paths these are. The full path: no
+      // shell expands a `~` inside an argument.
+      const dir = `"--gemini_dir=${await geminiDir(home)}"`;
+      const posix = `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy ${dir}`;
+      const commands = process.platform === "win32" ? `PowerShell:  $env:AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "1"; agy ${dir}\nGit Bash:    ${posix}` : posix;
+      throw new Error(
+        `agy isn't signed in with ${shown}. Sign it in first, in a terminal on ${hostname()}, where Paseo's daemon runs:\n\n${commands}\n\nOr add the account with a Google sign-in instead.`,
+      );
     }
     if (!identity.identity) throw new Error(`${shown} is signed in, but its sign-in names no Google account, so ZeroSub can't tell it from the others.`);
     let account: StoredAccount | undefined;
@@ -7441,6 +7466,7 @@ function applyIdentityFields(account: StoredAccount, identity: Identity, state: 
   account.plan = identity.plan ?? account.plan;
   account.organization = identity.organization ?? account.organization;
   if (!vaguer) account.identity = account.family === "antigravity" ? identity.identity : identity.identity ?? account.identity;
+  if (account.family === "antigravity") account.models = identity.models;
   // An identity without an email (Pi's) has nothing better to call an account that has a name.
   if ((account.autoLabel && (identity.email || !account.label)) || !account.label) {
     account.label = suggestLabel(account, state);

@@ -10,7 +10,7 @@ import type { ApiSummary, UsageWindow } from "../shared/model";
 import { ProgressEmitter, spawnEnv, type EnvPatch, type FamilyAdapter, type Identity, type LaunchWrap, type LoginHandle, type ProxyState, type RedeemReply, type UsageRead } from "./adapter";
 import { antigravityBinary } from "./binaries";
 import { ANTIGRAVITY_AUTH_ENV } from "./families";
-import { normalizeBaseUrl, stillWanted, withHome, type ApiConfig } from "./homes";
+import { normalizeBaseUrl, prepareAntigravityHome, stillWanted, withHome, type ApiConfig } from "./homes";
 import { readJson, readText, writeJsonAtomic } from "./json-file";
 import { dataDir, mainAntigravityDir } from "./paths";
 import { firstUrl, run, stripAnsi } from "./process";
@@ -205,6 +205,17 @@ async function windowsLauncher(): Promise<string> {
   return path;
 }
 
+/**
+ * The models `agy models` lists (`<id>\t<name>` a line), by the ID Paseo picks them by: without the
+ * thinking level agy appends, which Paseo sets apart. Undefined when it lists none in that form.
+ */
+function antigravityModels(output: string): string[] | undefined {
+  const ids = stripAnsi(output).split(/\r?\n/)
+    .flatMap((line) => /^\s*([\w.-]+)\t/.exec(line)?.[1] ?? [])
+    .map((id) => id.replace(/-(?:low|medium|high|xhigh)$/, ""));
+  return ids.length > 0 ? [...new Set(ids)] : undefined;
+}
+
 export function parseAntigravityUsage(output: string): UsageWindow[] {
   let body: unknown;
   try {
@@ -231,7 +242,7 @@ export function parseAntigravityUsage(output: string): UsageWindow[] {
 
 export class AntigravityAdapter implements FamilyAdapter {
   readonly family = "antigravity" as const;
-  readonly portable = false;
+  readonly portable = true;
   readonly usageSpacingMs = 5 * 60_000;
 
   async env(home: string | null): Promise<EnvPatch> {
@@ -315,9 +326,10 @@ export class AntigravityAdapter implements FamilyAdapter {
     return { ok, detail: ok ? null : "Install an agy version with ACP terminal sign-in (1.5 or later)." };
   }
 
-  async prepareHome(home: string): Promise<void> {
+  async prepareHome(home: string, wanted?: () => Promise<boolean>): Promise<void> {
     if (!isolates()) throw new Error(unsupported);
-    await mkdir(home, { recursive: true, mode: 0o700 });
+    const dir = await geminiDir(home);
+    await prepareAntigravityHome(home, dir, false, wanted);
   }
 
   async identity(home: string | null): Promise<Identity> {
@@ -335,7 +347,9 @@ export class AntigravityAdapter implements FamilyAdapter {
       }
     }
     const email = result.code === 0 ? await signedInAntigravityEmail(env, dir).catch(() => null) : null;
-    return { signedIn: result.code === 0, email, plan: null, organization: null, identity: email && `antigravity|${email}` };
+    // A gateway's models are its own, named as it likes: only a Google plan's are kept.
+    const models = result.code === 0 && !env.AGY_LLM_GATEWAY_URL ? antigravityModels(result.stdout) : undefined;
+    return { signedIn: result.code === 0, email, plan: null, organization: null, identity: email && `antigravity|${email}`, models };
   }
 
   async usage(home: string | null): Promise<UsageRead> {

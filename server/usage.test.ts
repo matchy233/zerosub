@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { UsageSchema, type Usage } from "../shared/model";
 import { SwitchGuard } from "./switch-guard";
-import { mergeUsage, retryDelayMs, showLimit } from "./usage";
+import { backoffMs, mergeUsage, retryDelayMs, showLimit } from "./usage";
 
 const reading = (patch: Partial<Usage> = {}): Usage => ({
   fetchedAt: "2026-09-23T08:00:00.000Z",
@@ -94,5 +94,11 @@ describe("SwitchGuard", () => {
     expect(guard.allows("a", 10_500)).toBe(true);
     guard.forget("a");
     expect(guard.allows("a", 2_000)).toBe(true);
+  });
+});
+
+describe("backoffMs", () => {
+  it("starts at two minutes and doubles with each 429 in a row, up to half an hour", () => {
+    expect([1, 2, 3, 4, 5, 6, 40].map(backoffMs)).toEqual([2, 4, 8, 16, 30, 30, 30].map((minutes) => minutes * 60_000));
   });
 });

@@ -85,6 +85,8 @@ export class ClaudeAdapter implements FamilyAdapter {
   readonly portable = true;
   /** Anthropic's usage endpoint answers 429 to rapid repeats. */
   readonly usageSpacingMs = 90_000;
+  /** Claude Code and Paseo read this endpoint too, and Anthropic limits the readers together. */
+  readonly usageBackgroundMs = 5 * 60_000;
   private readonly renewing = new Map<string, Promise<Credentials | null>>();
   private readonly resetNotes = new Map<string, string>();
 
